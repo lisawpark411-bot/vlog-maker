@@ -950,7 +950,7 @@ function mkVideo() {
   document.body.append(v); return v;
 }
 const V = [mkVideo(), mkVideo()]; let act = 0;
-const P = { playing: false, si: 0, token: 0, seekTok: 0, advancing: false, nextFor: -1, nextP: null, onEnd: null };
+const P = { playing: false, si: 0, token: 0, seekTok: 0, nextFor: -1, nextP: null, nextDone: false, pre: null, waiting: false, lead: 0.15, onEnd: null };
 const AU = { ctx: null, src: null, rec: null };
 function ensureAudio() {
   if (AU.ctx) return;
@@ -969,11 +969,21 @@ function seekV(v, t) {
     v.addEventListener('seeked', done); v.currentTime = t;
   });
 }
-async function prepare(v, ci, t) {
+async function prepare(v, ci, t, warm) {
   const clip = state.clips[ci]; if (!clip) return;
   if (v.dataset.cid !== String(clip.id)) { v.dataset.cid = String(clip.id); v.src = clip.url; v.load(); await once(v, 'loadedmetadata', 20000); }
   else if (v.readyState < 1) await once(v, 'loadedmetadata', 20000);
   await seekV(v, t);
+  // 다음 구간은 바로 재생해도 안 끊기게, 재생할 만큼 받아질 때까지 기다린다
+  if (warm && v.readyState < 3) await once(v, 'canplay', 1500).catch(() => {});
+}
+// 아이폰은 영상 칸마다 '사용자가 누른 순간'에 재생을 한 번 시작해 둬야 나중에 코드로 재생할 수 있다
+function primeVideos(clip) {
+  const v = V[1 - act]; if (v.dataset.primed) return; v.dataset.primed = '1';
+  if (!v.getAttribute('src') && clip) { v.dataset.cid = String(clip.id); v.src = clip.url; v.load(); }
+  const m = v.muted; v.muted = true;
+  const back = () => { v.pause(); v.muted = m; };
+  try { const pr = v.play(); if (pr && pr.then) pr.then(back, () => { v.muted = m; }); else back(); } catch (e) { v.muted = m; }
 }
 function setPlayUi(on) {
   $('playText').textContent = on ? '일시정지' : '재생';
@@ -981,7 +991,7 @@ function setPlayUi(on) {
   $('play').setAttribute('aria-label', on ? '일시정지' : '재생');
 }
 function stopPlayback() {
-  P.token++; P.playing = false; P.advancing = false; V.forEach(v => v.pause()); setPlayUi(false);
+  P.token++; P.playing = false; P.pre = null; P.waiting = false; V.forEach(v => v.pause()); setPlayUi(false);
 }
 function updateTime(t) {
   const total = state.tl.total;
@@ -1002,34 +1012,60 @@ async function playFrom(t) {
   if (t >= tl.total - 0.05) t = 0;
   ensureAudio(); AU.ctx.resume();
   const si = segIndexAt(tl, t), seg = tl.segs[si];
-  P.si = si; P.nextFor = -1;
+  primeVideos(state.clips[seg.ci]);
+  P.si = si; P.nextFor = -1; P.pre = null; P.waiting = false;
   await prepare(V[act], seg.ci, seg.s + (t - seg.t0));
   if (tok !== P.token) return;
+  const tp = performance.now();
   await V[act].play().catch(() => {});
   if (tok !== P.token) return;
+  // 이 기기가 재생을 시작하는 데 걸린 시간으로 첫 컷부터 미리 출발할 시간을 잡는다
+  P.lead = clamp(Math.max(P.lead * 0.8, (performance.now() - tp) / 1000 * 1.25 + 0.02), 0.06, 0.6);
   P.playing = true; setPlayUi(true); queueNext(); loop(tok);
 }
 function queueNext() {
-  const nxt = state.tl.segs[P.si + 1];
-  if (nxt) { P.nextFor = P.si + 1; P.nextP = prepare(V[1 - act], nxt.ci, nxt.s).catch(() => {}); } else P.nextFor = -1;
+  const nxt = state.tl.segs[P.si + 1], k = P.si + 1, tok = P.token;
+  P.pre = null; P.waiting = false; P.nextDone = false;
+  if (nxt) {
+    P.nextFor = k;
+    P.nextP = prepare(V[1 - act], nxt.ci, nxt.s, true).catch(() => {}).then(() => { if (tok === P.token && P.nextFor === k) P.nextDone = true; });
+  } else P.nextFor = -1;
+}
+// 다음 구간은 '재생을 시작하는 데 걸리는 시간(lead)'만큼 일찍 출발시킨다. 그래야 컷에서 화면과 소리가 끊기지 않는다.
+function startNext() {
+  const nv = V[1 - act]; P.pre = { t: performance.now(), p0: nv.currentTime, mv: 0 };
+  const pr = nv.play(); if (pr && pr.catch) pr.catch(() => {});
+}
+function swapTo(ni) {
+  const old = V[act], pre = P.pre;
+  old.pause(); act = 1 - act; P.si = ni;
+  // 실제로 걸린 시작 시간을 재서 다음 컷에 반영 (느린 폰일수록 더 일찍 출발)
+  P.lead = clamp(pre && pre.mv ? Math.max((pre.mv - pre.t) / 1000 * 1.25 + 0.02, P.lead * 0.85) : P.lead + 0.1, 0.06, 0.6);
+  queueNext();
 }
 function loop(tok) {
   if (tok !== P.token || !P.playing) return;
-  const seg = state.tl.segs[P.si], v = V[act];
-  if (v.currentTime >= seg.e - 0.02 || v.ended) advance(tok);
-  else { const t = clamp(seg.t0 + v.currentTime - seg.s, 0, state.tl.total); state.t = t; renderFrame(t); updateTime(t); if (E.active) updateExportProgress(t); }
-  requestAnimationFrame(() => loop(tok));
-}
-async function advance(tok) {
-  if (P.advancing) return; P.advancing = true;
-  const tl = state.tl, ni = P.si + 1;
-  if (ni >= tl.segs.length) { P.advancing = false; finish(); return; }
-  const nseg = tl.segs[ni], old = V[act], nv = V[1 - act];
-  try { if (P.nextFor === ni) await P.nextP; else await prepare(nv, nseg.ci, nseg.s); } catch (e) { /* 계속 진행 */ }
-  if (tok !== P.token) { P.advancing = false; return; }
-  const pr = nv.play(); old.pause(); act = 1 - act; P.si = ni;
-  await Promise.resolve(pr).catch(() => {});
-  P.advancing = false; if (tok === P.token) queueNext();
+  const segs = state.tl.segs, seg = segs[P.si], v = V[act], nxt = segs[P.si + 1], nv = V[1 - act], cur = v.currentTime;
+  if (!nxt) {
+    if (cur >= seg.e - 0.02 || v.ended) { finish(); return; }
+  } else if (!P.waiting) {
+    if (!P.pre && P.nextDone && cur >= seg.e - P.lead) startNext();
+    if (P.pre) {
+      const moving = nv.currentTime > P.pre.p0 + 0.003;
+      if (moving && !P.pre.mv) P.pre.mv = performance.now();
+      if ((moving && cur >= seg.e - 0.01) || cur >= seg.e + 0.12) swapTo(P.si + 1);
+    } else if (cur >= seg.e - 0.02 || v.ended) {
+      // 다음 구간이 아직 준비 안 됐으면(느린 폰) 잠깐 멈추고 기다렸다가 이어 간다
+      v.pause(); P.waiting = true;
+      const si = P.si, np = P.nextP;
+      np.then(() => { if (tok !== P.token || P.si !== si) return; startNext(); P.waiting = false; });
+    }
+  }
+  if (tok === P.token && P.playing) {
+    const a = V[act], sg = segs[P.si];
+    const t = clamp(sg.t0 + a.currentTime - sg.s, 0, state.tl.total); state.t = t; renderFrame(t); updateTime(t); if (E.active) updateExportProgress(t);
+    requestAnimationFrame(() => loop(tok));
+  }
 }
 function finish() {
   stopPlayback(); state.t = state.tl.total; updateTime(state.t); renderFrame(state.t);
@@ -1369,7 +1405,7 @@ $('modelHint').textContent = HINTS.small;
 $('fileWarn').hidden = location.protocol !== 'file:';
 $('cutOpts').style.opacity = 1;
 renderStyles(); renderSubs(); setCanvasSize(); renderFrame(0); loadFonts(); updateSummary();
-window.__vlog = { extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
+window.__vlog = { V, extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
 </script>
 </body>
 </html>
