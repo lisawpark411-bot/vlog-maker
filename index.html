@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>말쏙컷</title>
+<title>브이컷</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&family=Do+Hyeon&family=Gowun+Batang:wght@700&family=Jua&family=Noto+Sans+KR:wght@400;500;700;900&display=swap" rel="stylesheet">
@@ -149,7 +149,7 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 </head>
 <body>
 <header class="top">
-  <h1><i></i>말쏙컷</h1>
+  <h1><i></i>브이컷</h1>
   <p>영상을 올리면 말한 문장이 자막이 되고, 조용한 구간은 잘려요.</p>
 </header>
 
@@ -358,6 +358,7 @@ function speechRanges(db, duration, o) {
 // 클립 한 개에서 쓸 구간. mode: 'silence' 조용한 구간 자르기 / 'all' 그대로 / 'subs' 자막이 있는 부분만
 function keepRanges(clip, S) {
   const dur = clip.duration, mode = clip.mode || 'silence', whole = [{ s: 0, e: dur }];
+  if (!(dur > 0)) return [];
   if (mode === 'all') return whole;
   if (mode === 'subs') {
     const r = clip.subs.filter(x => x.text && x.text.trim()).map(x => { const p = x.manual ? 0 : S.pad; return { s: Math.max(0, x.s - p), e: Math.min(dur, x.e + p) }; });
@@ -723,27 +724,45 @@ const MAX_DECODE_MB = 500;
 let analysisChain = Promise.resolve();
 let pendingAnalysis = 0;
 const setLoad = (msg, kind) => setStatus('loadStatus', msg, kind);
-async function addFiles(list) {
+let metaChain = Promise.resolve();
+function finishBatch(b) {
+  if (b.fails.length) setLoad((b.added ? b.added + '개는 불러왔고, ' : '') + b.fails.length + '개는 불러오지 못했어요.\n\n' + b.fails.join('\n\n'), 'error');
+  else if (b.added) setLoad('영상 ' + b.added + '개를 불러왔어요. 소리 분석은 뒤에서 진행돼요. 그동안 아래 자막칸은 미리 쓸 수 있어요.', 'ok');
+  else setLoad('', '');
+}
+// 고르는 즉시 목록에 올린다. 영상 정보 읽기·썸네일·소리 분석은 뒤에서 차례로 진행한다.
+function addFiles(list) {
   const files = [...list].filter(f => !f.type || /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv|3gp)$/i.test(f.name));
-  if (!files.length) { setLoad('영상 파일이 아니에요. 갤러리에서 영상을 골라 주세요.', 'error'); return; }
-  const fails = []; let added = 0;
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    const clip = { id: state.uid++, file: f, name: f.name || ('영상' + (i + 1)), url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', note: '소리 분석 대기 중…', mode: 'silence', draft: { text: '', dur: '3', start: '' } };
-    setLoad('영상을 불러오는 중… (' + (i + 1) + '/' + files.length + ') ' + clip.name);
-    try { await readMeta(clip); }
-    catch (e) { URL.revokeObjectURL(clip.url); fails.push(clip.name + '\n' + e.message); continue; }
-    state.clips.push(clip); added++;
+  if (!files.length) { setLoad('영상 파일이 아니에요. 갤러리에서 영상을 골라 주세요.', 'error'); return Promise.resolve(); }
+  const batch = { fails: [], added: 0, left: files.length };
+  files.forEach((f, i) => {
+    const clip = { id: state.uid++, file: f, name: f.name || ('영상' + (i + 1)), url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', loading: true, note: '영상 정보 읽는 중…', mode: 'silence', draft: { text: '', dur: '3', start: '' } };
+    state.clips.push(clip);
+    metaChain = metaChain.then(() => loadClip(clip, batch));
+  });
+  setLoad('영상 ' + files.length + '개를 올렸어요. 정보를 읽는 중이에요…');
+  renderClips();
+  return metaChain;
+}
+async function loadClip(clip, batch) {
+  try {
+    if (!state.clips.includes(clip)) return;          // 읽는 동안 지워졌으면 그만
+    await readMeta(clip);
+    if (!state.clips.includes(clip)) return;
+    clip.loading = false; clip.note = '소리 분석 대기 중…'; batch.added++;
     setCanvasSize(); renderClips(); refresh(); makeThumb(clip);
     pendingAnalysis++;
     analysisChain = analysisChain.then(() => analyze(clip)).catch(() => {}).then(() => {
       if (--pendingAnalysis === 0 && /불러왔어요/.test($('loadStatus').textContent) && !/못했어요/.test($('loadStatus').textContent)) setLoad('소리 분석까지 끝났어요. 2단계에서 자막을 만들어 보세요.', 'ok');
     });
+  } catch (e) {
+    const i = state.clips.indexOf(clip);
+    if (i >= 0) { state.clips.splice(i, 1); URL.revokeObjectURL(clip.url); batch.fails.push(clip.name + '\n' + e.message); renderClips(); refresh(); }
+  } finally {
+    if (--batch.left === 0) finishBatch(batch);
   }
-  if (fails.length) setLoad((added ? added + '개는 불러왔고, ' : '') + fails.length + '개는 불러오지 못했어요.\n\n' + fails.join('\n\n'), 'error');
-  else setLoad('영상 ' + added + '개를 불러왔어요. 소리 분석은 뒤에서 진행돼요. 그동안 아래 자막칸은 미리 쓸 수 있어요.', 'ok');
 }
-const metaText = clip => fmtClock(clip.duration) + ' · ' + clip.w + '×' + clip.h + (clip.note ? ' · ' + clip.note : '');
+const metaText = clip => clip.loading ? clip.note : fmtClock(clip.duration) + ' · ' + clip.w + '×' + clip.h + (clip.note ? ' · ' + clip.note : '');
 function paintMeta(clip) { const el = document.querySelector('.clip[data-id="' + clip.id + '"] .meta span'); if (el) el.textContent = metaText(clip); }
 async function analyze(clip) {
   if (!state.clips.includes(clip)) return;
@@ -841,6 +860,7 @@ function renderClips() {
       class: 'chip', type: 'button', title: '눌러서 지우기', 'aria-label': '자막 지우기: ' + m.text,
       text: m.text + ' · ' + (m.e - m.s).toFixed(1) + '초 ✕',
       onclick: () => { clip.subs = clip.subs.filter(x => x !== m); renderClips(); renderSubs(); refresh(); } }))) : null;
+    if (clip.loading) { ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl)); return; }
     ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl, modeRow, strip, capForm, chips));
   });
   drawStrips();
@@ -872,7 +892,7 @@ function drawStrips() {
 
 // ---------------------------------------------------------------- 화면 크기 / 그리기
 function setCanvasSize() {
-  const cv = $('cv'), c0 = state.clips[0];
+  const cv = $('cv'), c0 = state.clips.find(c => c.w > 0 && c.h > 0);
   const ar = c0 ? c0.w / c0.h : 9 / 16;
   let W, H;
   if (ar <= 1) { W = S.res; H = Math.round(S.res / ar); } else { H = S.res; W = Math.round(S.res * ar); }
