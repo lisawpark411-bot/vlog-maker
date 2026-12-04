@@ -7,6 +7,23 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&family=Do+Hyeon&family=Gowun+Batang:wght@700&family=Jua&family=Noto+Sans+KR:wght@400;500;700;900&display=swap" rel="stylesheet">
+<script>
+(function () {
+  var last = '';
+  function show(msg) {
+    if (!msg || /ResizeObserver/.test(msg)) return;
+    last = msg;
+    var b = document.getElementById('errBox'); if (!b) return;
+    document.getElementById('errMsg').textContent = msg;
+    document.getElementById('errSub').textContent = navigator.userAgent;
+    b.hidden = false;
+  }
+  window.__showErr = show;
+  window.addEventListener('error', function (e) { show((e.message || '알 수 없는 오류') + (e.filename ? ' (' + String(e.filename).split('/').pop() + ':' + e.lineno + ')' : '')); });
+  window.addEventListener('unhandledrejection', function (e) { var r = e.reason; show('처리되지 않은 오류: ' + (r && r.message ? r.message : String(r))); });
+  document.addEventListener('DOMContentLoaded', function () { if (last) show(last); });
+})();
+</script>
 <style>
 /* 구성: 왼쪽에 미리보기를 고정하고, 오른쪽에 작업 순서(1 클립 → 5 저장)를 세로로 둔다 */
 :root{
@@ -40,6 +57,13 @@ button,input,select,textarea{font:inherit;color:inherit}
 .top h1{margin:0;font:400 28px/1.1 var(--font-display);letter-spacing:.01em}
 .top h1 i{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--accent);margin-right:8px;transform:translateY(-3px)}
 .top p{margin:0;color:var(--muted)}
+.savebar{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.savebar .ok{color:var(--ok)} .savebar .bad{color:var(--bad)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 16px}
+.errbox{margin:8px 0;padding:12px 14px;border:1px solid var(--bad);border-radius:12px;background:rgba(255,138,125,.12);display:grid;gap:4px;justify-items:start}
+.errbox b{color:var(--bad)} .errbox p{margin:0;word-break:break-word} .errbox .errsub{font-size:11px;color:var(--muted)}
+.resume{margin:8px 0;padding:12px 14px;border:1px solid var(--blue);border-radius:12px;background:rgba(107,155,255,.1);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.resume p{margin:0;flex:1 1 220px}
 
 .layout{max-width:1180px;margin:0 auto;padding:8px 16px 56px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
 @media (min-width:920px){
@@ -151,7 +175,20 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 <header class="top">
   <h1><i></i>브이컷</h1>
   <p>영상을 올리면 말한 문장이 자막이 되고, 조용한 구간은 잘려요.</p>
+  <div class="savebar"><span id="saveState" role="status" aria-live="polite">자동 저장 켜짐</span><button class="btn small" id="saveNow" type="button">지금 저장</button></div>
 </header>
+<div class="wrap">
+  <div class="errbox" id="errBox" role="alert" hidden>
+    <b>오류가 났어요</b>
+    <p id="errMsg"></p>
+    <p class="errsub" id="errSub"></p>
+    <button class="btn small" id="errClose" type="button">닫기</button>
+  </div>
+  <div class="resume" id="resume" hidden>
+    <p id="resumeMsg"></p>
+    <button class="btn small" id="resumeDel" type="button">새로 시작</button>
+  </div>
+</div>
 
 <main class="layout">
   <section class="stage" aria-label="미리보기">
@@ -549,6 +586,7 @@ function assembleAdts(info, chunkBytes) {
 const $ = id => document.getElementById(id);
 const S = { cut: true, sens: 10, minSil: 0.7, pad: 0.15, styleId: 'clean', size: 1, posY: 0.8, maxChars: 18, res: 720, burn: true, lang: 'ko', model: 'small' };
 const state = { clips: [], tl: { segs: [], subs: [], keeps: [], total: 0 }, t: 0, uid: 1 };
+const PS = { db: null, timer: 0, running: false, again: false, relink: [], failed: 0, ready: false };
 const MOCK = /[#&?]mock/.test(location.href);
 
 const STYLES = [
@@ -606,6 +644,8 @@ async function makeThumb(clip) {
     const c = document.createElement('canvas'); c.width = 112; c.height = Math.max(1, Math.round(112 * clip.h / clip.w));
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
     clip.thumb = c.toDataURL('image/jpeg', 0.7);
+    const pw = Math.min(360, clip.w), pc = document.createElement('canvas'); pc.width = pw; pc.height = Math.max(1, Math.round(pw * clip.h / clip.w));
+    pc.getContext('2d').drawImage(v, 0, 0, pc.width, pc.height); clip.poster = pc.toDataURL('image/jpeg', 0.75);
     const li = document.querySelector('.clip[data-id="' + clip.id + '"]');
     const first = li && li.firstElementChild;
     if (first && first.classList.contains('ph')) first.replaceWith(h('img', { src: clip.thumb, alt: '' }));
@@ -750,6 +790,8 @@ async function loadClip(clip, batch) {
     await readMeta(clip);
     if (!state.clips.includes(clip)) return;
     clip.loading = false; clip.note = '소리 분석 대기 중…'; batch.added++;
+    if (applyRelink(clip)) clip.note = '저장해 둔 자막과 설정을 이어 붙였어요 · 소리 분석 대기 중…';
+    PS.ready = true;
     setCanvasSize(); renderClips(); refresh(); makeThumb(clip);
     pendingAnalysis++;
     analysisChain = analysisChain.then(() => analyze(clip)).catch(() => {}).then(() => {
@@ -840,9 +882,9 @@ function renderClips() {
     const durIn = h('input', { type: 'number', step: '0.5', min: '0.5', inputmode: 'decimal', 'aria-label': '보여줄 시간(초)' });
     const startIn = h('input', { type: 'number', step: '0.1', min: '0', inputmode: 'decimal', placeholder: '자동', 'aria-label': '영상에서 시작할 위치(초)' });
     tIn.value = d.text; durIn.value = d.dur; startIn.value = d.start;
-    tIn.addEventListener('input', () => { d.text = tIn.value; });
-    durIn.addEventListener('input', () => { d.dur = durIn.value; });
-    startIn.addEventListener('input', () => { d.start = startIn.value; });
+    tIn.addEventListener('input', () => { d.text = tIn.value; scheduleSave(); });
+    durIn.addEventListener('input', () => { d.dur = durIn.value; scheduleSave(); });
+    startIn.addEventListener('input', () => { d.start = startIn.value; scheduleSave(); });
     const addNow = () => {
       const err = addManualCaption(clip, tIn.value, durIn.value, startIn.value);
       if (err) { toast(err); return; }
@@ -927,6 +969,11 @@ function drawSub(c, W, H, text) {
 }
 
 const E = { active: false, burn: true, t0: 0, obs: new Map(), cancel: false };
+function posterImg(clip) {
+  const src = clip.poster || clip.thumb; if (!src) return null;
+  if (!clip._pi || clip._pis !== src) { clip._pis = src; clip._pi = new Image(); clip._pi.onload = () => renderFrame(state.t); clip._pi.src = src; }
+  return clip._pi;
+}
 function renderFrame(t = state.t) {
   const cv = $('cv'), c = cv.getContext('2d'), W = cv.width, H = cv.height;
   c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
@@ -936,6 +983,9 @@ function renderFrame(t = state.t) {
     if (v.readyState >= 2 && v.videoWidth) {
       const k = Math.min(W / v.videoWidth, H / v.videoHeight), dw = v.videoWidth * k, dh = v.videoHeight * k;
       c.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    } else {
+      const seg = state.tl.segs[P.si], cl = seg && state.clips[seg.ci], im = cl && posterImg(cl);
+      if (im && im.complete && im.naturalWidth) { const k = Math.min(W / im.naturalWidth, H / im.naturalHeight), dw = im.naturalWidth * k, dh = im.naturalHeight * k; c.drawImage(im, (W - dw) / 2, (H - dh) / 2, dw, dh); }
     }
   } else {
     const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#34425F'); g.addColorStop(1, '#10141B');
@@ -994,8 +1044,17 @@ async function prepare(v, ci, t, warm) {
   if (v.dataset.cid !== String(clip.id)) { v.dataset.cid = String(clip.id); v.src = clip.url; v.load(); await once(v, 'loadedmetadata', 20000); }
   else if (v.readyState < 1) await once(v, 'loadedmetadata', 20000);
   await seekV(v, t);
+  if (v.readyState < 2) { await kickFrame(v); await seekV(v, t); }
   // 다음 구간은 바로 재생해도 안 끊기게, 재생할 만큼 받아질 때까지 기다린다
   if (warm && v.readyState < 3) await once(v, 'canplay', 1500).catch(() => {});
+}
+// 일부 폰은 가만히 두면 화면 데이터를 안 받아 온다. 소리 없이 잠깐 재생해서 첫 화면을 받는다.
+async function kickFrame(v) {
+  await once(v, 'loadeddata', 1200).catch(() => {});
+  if (v.readyState >= 2) return;
+  const m = v.muted; v.muted = true;
+  try { await Promise.race([v.play(), sleep(1500)]); await sleep(80); v.pause(); } catch (e) { /* 막히면 썸네일로 대신한다 */ }
+  v.muted = m;
 }
 // 아이폰은 영상 칸마다 '사용자가 누른 순간'에 재생을 한 번 시작해 둬야 나중에 코드로 재생할 수 있다
 function primeVideos(clip) {
@@ -1101,7 +1160,7 @@ function updateSummary() {
     document.createTextNode('원본 '), h('b', { text: fmtClock(orig) }), document.createTextNode(' → 편집본 '), h('b', { text: fmtClock(tl.total) }),
     document.createTextNode(cut >= 1 ? ' (' + Math.round(cut) + '초 줄임)' : ''), document.createTextNode(' · 자막 '), h('b', { text: String(tl.subs.length) + '개' }));
 }
-function rebuild() { state.tl = buildTimeline(state.clips, S); state.measured = null; }
+function rebuild() { state.tl = buildTimeline(state.clips, S); state.measured = null; scheduleSave(); }
 function refresh() {
   stopPlayback(); rebuild(); updateSummary();
   const sc = $('scrub'); sc.max = state.tl.total.toFixed(2); sc.disabled = !state.tl.segs.length;
@@ -1277,7 +1336,7 @@ function chunksToSubs(clip, chunks) {
 let sttRunning = false;
 async function makeSubtitles() {
   if (sttRunning) return;
-  const targets = state.clips.filter(c => c.audio);
+  const targets = state.clips.filter(c => c.audio || c.db);
   if (!state.clips.length) { toast('먼저 1단계에서 영상을 올려 주세요.'); return; }
   if (!targets.length) { toast('소리 분석이 끝나면 다시 눌러 주세요.'); return; }
   sttRunning = true; stopPlayback(); lock('c2'); $('stt').disabled = true; dl.clear();
@@ -1293,6 +1352,7 @@ async function makeSubtitles() {
       setStatus('sttStatus', `${i + 1}/${targets.length} 클립의 말을 글자로 바꾸는 중… 영상 길이에 따라 몇 분 걸릴 수 있어요.`);
       await sleep(30);
       let res;
+      if (!MOCK && !clip.audio) { setStatus('sttStatus', `${i + 1}/${targets.length} 클립의 소리를 읽는 중…`); clip.audio = await decodeAudio16k(clip.file, clip.duration); }
       if (MOCK) res = { chunks: (window.__MOCK_CHUNKS || {})[clip.name] || [] };
       else { const copy = clip.audio.slice(); res = await callWorker({ type: 'transcribe', audio: copy, lang: LANG_NAME[S.lang] }, [copy.buffer]); }
       let chunks = res.chunks;
@@ -1420,12 +1480,153 @@ window.addEventListener('resize', () => { clearTimeout(rfTimer); rfTimer = setTi
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', drawStrips);
 document.addEventListener('visibilitychange', () => { if (document.hidden && E.active) toast('탭을 벗어나면 저장이 멈출 수 있어요. 다시 돌아와 주세요.'); });
 
+
+// ---------------------------------------------------------------- 프로젝트 저장 (이 폰의 브라우저 안에 보관)
+function idb() {
+  return PS.db || (PS.db = new Promise((res, rej) => {
+    try {
+      const r = indexedDB.open('vcut', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('videos'); };
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error || new Error('저장소를 열 수 없어요'));
+    } catch (e) { rej(e); }
+  }));
+}
+async function idbDo(store, mode, fn) {
+  const d = await idb();
+  return new Promise((res, rej) => {
+    const tx = d.transaction(store, mode); let req;
+    try { req = fn(tx.objectStore(store)); } catch (e) { rej(e); return; }
+    tx.oncomplete = () => res(req && 'result' in req ? req.result : undefined);
+    tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error('저장이 취소됐어요'));
+  });
+}
+const idbGet = (store, key) => idbDo(store, 'readonly', st => st.get(key));
+const idbPut = (store, key, val) => idbDo(store, 'readwrite', st => st.put(val, key));
+const idbDel = (store, key) => idbDo(store, 'readwrite', st => st.delete(key));
+const idbKeys = store => idbDo(store, 'readonly', st => st.getAllKeys());
+const idbClear = store => idbDo(store, 'readwrite', st => st.clear());
+function setSaveState(kind, extra) {
+  const el = $('saveState'); if (!el) return;
+  const t = new Date(), hm = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+  el.className = kind === 'saved' ? 'ok' : kind === 'error' ? 'bad' : '';
+  el.textContent = kind === 'saving' ? '저장 중…' + (extra ? ' ' + extra : '')
+    : kind === 'saved' ? '저장됨 ✓ ' + hm
+    : kind === 'partial' ? '편집 내용은 저장됨 ' + hm + ' · 영상 ' + PS.failed + '개는 용량 때문에 못 담았어요'
+    : kind === 'error' ? '저장하지 못했어요: ' + extra
+    : kind === 'empty' ? '자동 저장 켜짐' : '';
+}
+function projectData() {
+  return { v: 1, savedAt: Date.now(), uid: state.uid, S: { ...S },
+    clips: state.clips.filter(c => !c.loading).map(c => ({
+      id: c.id, name: c.name, size: c.file.size, type: c.file.type, modified: c.file.lastModified || 0,
+      duration: c.duration, w: c.w, h: c.h, mode: c.mode, draft: c.draft, thumb: c.thumb || '', poster: c.poster || '',
+      subs: c.subs.map(x => ({ id: x.id, s: x.s, e: x.e, text: x.text, manual: !!x.manual })),
+      hl: c.hl ? c.hl.map(x => ({ s: x.s, e: x.e, score: x.score, on: x.on })) : null,
+      vis: c.vis || null, db: c.db || null })).concat(PS.relink) };
+}
+async function roomFor(bytes) {
+  try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); if (e.quota && e.quota - (e.usage || 0) < bytes * 1.15 + 20 * 1048576) return false; } } catch (e) { /* 모르면 시도한다 */ }
+  return true;
+}
+function scheduleSave(ms = 1500) { if (!PS.ready) return; clearTimeout(PS.timer); PS.timer = setTimeout(saveProject, ms); }
+async function saveProject() {
+  if (PS.running) { PS.again = true; return; }
+  PS.running = true; clearTimeout(PS.timer);
+  try {
+    const ready = state.clips.filter(c => !c.loading);
+    if (!ready.length) {
+      if (PS.relink.length) return;                     // 영상을 다시 올리기 전에는 저장해 둔 내용을 지우지 않는다
+      await idbClear('kv'); await idbClear('videos'); setSaveState('empty'); return;
+    }
+    setSaveState('saving');
+    await idbPut('kv', 'project', projectData());      // 편집 내용은 작아서 먼저 저장
+    let failed = 0;
+    for (const c of ready) {
+      if (c.saved) continue;
+      if (c.saveFail) { failed++; continue; }
+      setSaveState('saving', '영상 ' + c.name);
+      try {
+        if (!(await roomFor(c.file.size))) throw new Error('quota');
+        await idbPut('videos', c.id, c.file); c.saved = true;
+      } catch (e) { c.saveFail = true; failed++; }
+    }
+    const keep = new Set(ready.map(c => c.id));
+    for (const k of await idbKeys('videos')) if (!keep.has(k)) await idbDel('videos', k);
+    PS.failed = failed; setSaveState(failed ? 'partial' : 'saved');
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  } catch (e) { setSaveState('error', e && e.message ? e.message : String(e)); }
+  finally { PS.running = false; if (PS.again) { PS.again = false; scheduleSave(300); } }
+}
+function syncControls() {
+  $('cut').checked = !!S.cut; $('cutOpts').style.opacity = S.cut ? 1 : .5;
+  const F = { sens: v => String(v), minSil: v => v.toFixed(1) + '초', pad: v => v.toFixed(2) + '초', size: v => Math.round(v * 100) + '%', posY: v => Math.round(v * 100) + '%' };
+  for (const id of Object.keys(F)) { $(id).value = S[id]; $(id + 'V').textContent = F[id](S[id]); }
+  $('maxChars').value = S.maxChars; $('maxCharsV').textContent = String(S.maxChars);
+  $('res').value = String(S.res); $('burn').checked = !!S.burn; $('lang').value = S.lang;
+  document.querySelectorAll('input[name=model]').forEach(r => { r.checked = r.value === S.model; });
+  $('modelHint').textContent = HINTS[S.model] || '';
+  renderStyles();
+}
+async function restoreProject(proj) {
+  stopPlayback(); resetVideos();
+  state.clips.forEach(c => URL.revokeObjectURL(c.url)); state.clips = [];
+  Object.assign(S, proj.S || {}); syncControls();
+  state.uid = Math.max(state.uid, proj.uid || 1, ...proj.clips.map(c => c.id + 1));
+  const missing = [];
+  for (const rec of proj.clips) {
+    let blob = null; try { blob = await idbGet('videos', rec.id); } catch (e) { /* 없는 걸로 본다 */ }
+    if (!blob) { missing.push(rec); continue; }
+    const file = (typeof File === 'function' && blob instanceof File) ? blob : new File([blob], rec.name, { type: rec.type || blob.type, lastModified: rec.modified || Date.now() });
+    state.clips.push({ id: rec.id, file, name: rec.name, url: URL.createObjectURL(file), duration: rec.duration, w: rec.w, h: rec.h,
+      db: rec.db || null, audio: null, subs: rec.subs || [], thumb: rec.thumb || '', poster: rec.poster || '', vis: rec.vis || null, hl: rec.hl || null,
+      loading: false, note: rec.db ? '' : '소리 분석 대기 중…', mode: rec.mode || 'silence', draft: rec.draft || { text: '', dur: '3', start: '' }, saved: true });
+  }
+  PS.relink = missing.map(r => ({ ...r, hl: r.hl, subs: r.subs }));
+  setCanvasSize(); renderClips(); renderSubs(); state.t = 0; refresh(); loadFontsSoon();
+  for (const c of state.clips) if (!c.db) { pendingAnalysis++; analysisChain = analysisChain.then(() => analyze(c)).catch(() => {}).then(() => { pendingAnalysis--; }); }
+  const done = state.clips.length;
+  if (missing.length) setLoad('영상 ' + done + '개를 불러왔어요. 영상 ' + missing.length + '개(' + missing.map(m => m.name).join(', ') + ')는 저장 공간이 부족해 같이 못 담았어요. 같은 영상을 다시 올리면 자막과 설정이 이어져요.', 'error');
+  else setLoad('이어서 작업할 수 있게 불러왔어요 (영상 ' + done + '개).', 'ok');
+  PS.ready = true; scheduleSave(800);
+}
+// 같은 이름·크기의 영상을 다시 올리면 저장해 둔 자막/설정을 이어 붙인다
+function applyRelink(clip) {
+  const i = PS.relink.findIndex(r => r.name === clip.name && r.size === clip.file.size); if (i < 0) return false;
+  const r = PS.relink.splice(i, 1)[0];
+  clip.subs = (r.subs || []).map(x => ({ ...x })); clip.mode = r.mode || clip.mode; clip.draft = r.draft || clip.draft; clip.hl = r.hl || null; clip.vis = r.vis || null;
+  return true;
+}
+function newProject() {
+  stopPlayback(); resetVideos();
+  state.clips.forEach(c => URL.revokeObjectURL(c.url)); state.clips = []; PS.relink = []; state.t = 0;
+  setCanvasSize(); renderClips(); renderSubs(); refresh(); setLoad('', '');
+  idbClear('kv').catch(() => {}); idbClear('videos').catch(() => {});
+  $('resume').hidden = true; PS.ready = true; setSaveState('empty');
+}
+// 열자마자 저장해 둔 작업이 있으면 바로 이어서 불러온다 (새로 시작하려면 위쪽 버튼)
+async function checkSaved() {
+  let proj = null; try { proj = await idbGet('kv', 'project'); } catch (e) { PS.ready = true; return; }
+  if (!proj || !proj.clips || !proj.clips.length || state.clips.length) { PS.ready = true; return; }
+  try {
+    await restoreProject(proj);
+    const when = new Date(proj.savedAt), p2 = n => String(n).padStart(2, '0');
+    $('resumeMsg').textContent = '저장해 둔 작업을 불러왔어요 · ' + (when.getMonth() + 1) + '/' + when.getDate() + ' ' + p2(when.getHours()) + ':' + p2(when.getMinutes()) + ' 저장';
+    $('resume').hidden = false;
+  } catch (e) { PS.ready = true; window.__showErr('저장해 둔 작업을 불러오지 못했어요: ' + e.message); }
+}
+$('resumeDel').addEventListener('click', () => { if (confirm('저장해 둔 작업을 지우고 새로 시작할까요?')) newProject(); });
+$('saveNow').addEventListener('click', () => { PS.ready = true; saveProject(); });
+$('errClose').addEventListener('click', () => { $('errBox').hidden = true; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && PS.ready) saveProject(); });
+window.addEventListener('pagehide', () => { if (PS.ready) saveProject(); });
+
 // ---------------------------------------------------------------- 시작
 $('modelHint').textContent = HINTS.small;
 $('fileWarn').hidden = location.protocol !== 'file:';
 $('cutOpts').style.opacity = 1;
 renderStyles(); renderSubs(); setCanvasSize(); renderFrame(0); loadFonts(); updateSummary();
-window.__vlog = { V, extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
+checkSaved();
+window.__vlog = { PS, idbGet, idbKeys, saveProject, restoreProject, V, extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
 </script>
 </body>
 </html>
