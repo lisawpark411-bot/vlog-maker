@@ -69,7 +69,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .hint.warn{color:var(--bad)}
 .grid2{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
 label.field{display:grid;gap:4px;font-size:13px;color:var(--muted)}
-select,input[type=number]{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--ink);min-height:40px}
+select,input[type=number],input[type=text]{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--ink);min-height:40px}
 input[type=range]{width:100%;accent-color:var(--accent)}
 .range{display:grid;grid-template-columns:1fr auto;gap:2px 10px;align-items:center;font-size:13px;color:var(--muted)}
 .range input{grid-column:1/-1}
@@ -93,14 +93,15 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .btn svg{width:16px;height:16px;fill:currentColor}
 .actions{display:flex;gap:10px;flex-wrap:wrap}
 progress{width:100%;height:8px;accent-color:var(--accent)}
-.status{margin:0;font-size:14px;min-height:1.5em}
+.status{margin:0;font-size:14px;min-height:1.5em;white-space:pre-line}
 .status.error{color:var(--bad);font-weight:500}
 .status.ok{color:var(--ok);font-weight:500}
 
-.drop{display:grid;gap:2px;justify-items:center;text-align:center;border:2px dashed var(--line);border-radius:12px;padding:22px 14px;cursor:pointer;background:var(--bg)}
+.drop{position:relative;display:grid;gap:2px;justify-items:center;text-align:center;border:2px dashed var(--line);border-radius:12px;padding:22px 14px;cursor:pointer;background:var(--bg)}
 .drop b{font-weight:700}
 .drop span{color:var(--muted);font-size:13px}
-.drop:hover,.drop.over,.sr:focus-visible+.drop{border-color:var(--accent)}
+.drop:hover,.drop.over,.drop:focus-within{border-color:var(--accent)}
+.cover{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:0}
 .clips{list-style:none;margin:0;padding:0;display:grid;gap:10px}
 .clip{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:4px 12px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:10px}
 .clip img,.clip .ph{width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--bg)}
@@ -108,9 +109,15 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 .clip .meta b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .clip .meta span{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
 .clip .ctl{display:flex;gap:6px}
-.nocut{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;padding-top:2px}
-.nocut input{width:18px;height:18px;accent-color:var(--accent)}
-.nocut:has(input:disabled){opacity:.5;cursor:not-allowed}
+.mode{grid-column:1/-1;display:grid;grid-template-columns:auto 1fr;gap:10px;align-items:center;font-size:13px;color:var(--muted)}
+.mode select{min-height:38px;padding:4px 8px;width:100%}
+.cap{grid-column:1/-1;display:grid;gap:8px;border-top:1px dashed var(--line);padding-top:10px;margin-top:2px}
+.cap input[type=text]{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-height:42px;color:var(--ink)}
+.cap-row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.cap-row label{display:grid;gap:2px;font-size:12px;color:var(--muted)}
+.cap-row input{width:96px;min-height:38px;padding:4px 8px}
+.chips{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap}
+.tag{font-size:12px;color:var(--blue);font-weight:700}
 .strip{grid-column:1/-1;width:100%;height:46px;display:block;border-radius:8px;background:var(--bg);margin-top:4px}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
 .legend i{display:inline-block;width:14px;height:8px;border-radius:2px;margin-right:6px;vertical-align:middle}
@@ -165,11 +172,12 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
   <div class="steps" id="steps">
     <section class="card" id="c1">
       <header><span class="n">1</span><h2>클립 올리기</h2></header>
-      <input id="file" class="sr" type="file" accept="video/*" multiple>
-      <label class="drop" id="drop" for="file">
-        <b>영상을 끌어다 놓거나 눌러서 고르세요</b>
-        <span>여러 개를 고르면 올린 순서대로 이어 붙여요</span>
+      <label class="drop" id="drop">
+        <input id="file" class="cover" type="file" accept="video/*" multiple>
+        <b>영상을 눌러서 고르세요</b>
+        <span>여러 개를 고르면 올린 순서대로 이어 붙여요 · 컴퓨터에서는 끌어다 놓아도 돼요</span>
       </label>
+      <p class="status" id="loadStatus" role="status" aria-live="polite"></p>
       <ul class="clips" id="clips"></ul>
       <div class="legend" id="legend" hidden>
         <span><i style="background:var(--ink)"></i>남는 소리</span>
@@ -202,6 +210,7 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
         <input id="maxChars" type="range" min="10" max="30" step="1" value="18">
       </label>
       <p class="hint" id="modelHint"></p>
+      <p class="hint">직접 쓴 자막은 자막을 다시 만들어도 그대로 남아요.</p>
       <p class="hint warn" id="fileWarn" hidden>파일을 직접 열면 인식 모델을 열 때마다 다시 받아요. 웹에 올려서 열면 한 번만 받아요.</p>
       <div class="actions"><button class="btn primary" id="stt" type="button">자막 만들기</button></div>
       <progress id="dlbar" max="100" value="0" hidden></progress>
@@ -225,7 +234,7 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
           <input id="pad" type="range" min="0.05" max="0.4" step="0.01" value="0.15">
         </label>
       </div>
-      <p class="hint">자막이 있는 구간은 강도와 상관없이 항상 남아요. 자르고 싶지 않은 클립은 1단계 목록에서 클립마다 '자르지 않고 그대로 쓰기'를 켜세요.</p>
+      <p class="hint">자막이 있는 구간은 강도와 상관없이 항상 남아요. 클립마다 1단계 목록에서 자르는 방식을 따로 고를 수 있어요. 이 스위치를 끄면 '조용한 구간 자르기'를 고른 클립은 자르지 않아요.</p>
     </section>
 
     <section class="card" id="c4">
@@ -346,12 +355,26 @@ function speechRanges(db, duration, o) {
   if (!keep.length) return [{ s: 0, e: duration }];
   return mergeRanges(keep.map(x => ({ s: Math.max(0, x.s - o.pad), e: Math.min(duration, x.e + o.pad) })));
 }
+// 클립 한 개에서 쓸 구간. mode: 'silence' 조용한 구간 자르기 / 'all' 그대로 / 'subs' 자막이 있는 부분만
 function keepRanges(clip, S) {
-  const dur = clip.duration;
-  if (!S.cut || clip.noCut || !clip.db) return [{ s: 0, e: dur }];
+  const dur = clip.duration, mode = clip.mode || 'silence', whole = [{ s: 0, e: dur }];
+  if (mode === 'all') return whole;
+  if (mode === 'subs') {
+    const r = clip.subs.filter(x => x.text && x.text.trim()).map(x => { const p = x.manual ? 0 : S.pad; return { s: Math.max(0, x.s - p), e: Math.min(dur, x.e + p) }; });
+    return r.length ? mergeRanges(r) : whole;
+  }
+  if (!S.cut || !clip.db) return whole;
   const r = speechRanges(clip.db, dur, S);
-  for (const sub of clip.subs) r.push({ s: Math.max(0, sub.s - 0.1), e: Math.min(dur, sub.e + 0.1) });
+  for (const sub of clip.subs) { const p = sub.manual ? 0 : 0.1; r.push({ s: Math.max(0, sub.s - p), e: Math.min(dur, sub.e + p) }); }
   return mergeRanges(r);
+}
+// 직접 쓴 자막을 넣을 영상 위치. cursor부터 다른 자막과 겹치지 않는 첫 빈 자리를 찾는다. 없으면 null.
+function findFreeStart(subs, dur, total, cursor) {
+  const ok = t => t >= 0 && t + dur <= total + 1e-6 && !subs.some(x => t < x.e - 1e-6 && t + dur > x.s + 1e-6);
+  const c = cursor || 0, ends = subs.map(x => x.e).sort((a, b) => a - b);
+  const order = [c, ...ends.filter(t => t >= c), 0, ...ends.filter(t => t < c)];
+  for (const t of order) if (ok(t)) return t;
+  return null;
 }
 // 클립들을 이어 붙인 최종 타임라인. 자막 시간도 최종 시간으로 바꿔 준다.
 function buildTimeline(clips, S) {
@@ -478,21 +501,41 @@ function lock(exceptId) {
 const mb = n => (n / 1048576).toFixed(0);
 
 // ---------------------------------------------------------------- 클립 불러오기
+const HIDE_CSS = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+function mediaErrMsg(v) {
+  const c = v.error && v.error.code;
+  if (c === 4) return '이 기기에서 재생할 수 없는 영상 형식이에요(코덱 미지원). 아이폰은 설정 > 카메라 > 포맷에서 "호환성 우선"으로 찍거나, mp4(H.264)로 바꿔서 올려 주세요.';
+  if (c === 3) return '영상 파일이 손상됐거나 끝까지 받아지지 않았어요. 다시 골라 주세요.';
+  return '영상을 열지 못했어요(코드 ' + (c || '?') + ').';
+}
 async function readMeta(clip) {
   const v = document.createElement('video');
-  v.muted = true; v.preload = 'metadata'; v.playsInline = true; v.src = clip.url;
-  await once(v, 'loadedmetadata', 10000);
-  clip.duration = v.duration; clip.w = v.videoWidth; clip.h = v.videoHeight;
-  if (!isFinite(clip.duration) || !clip.w) throw new Error('no video');
+  v.muted = true; v.playsInline = true; v.preload = 'metadata';
+  v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+  v.style.cssText = HIDE_CSS; document.body.append(v);
+  let kick = 0;
   try {
-    v.currentTime = Math.min(1, clip.duration / 3);
-    await once(v, 'seeked', 4000);
-    const c = document.createElement('canvas'); const r = clip.h / clip.w;
-    c.width = 112; c.height = Math.round(112 * r);
-    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-    clip.thumb = c.toDataURL('image/jpeg', 0.7);
-  } catch (e) { /* 썸네일은 없어도 된다 */ }
-  v.removeAttribute('src'); v.load();
+    const ready = new Promise((res, rej) => {
+      const to = setTimeout(() => rej(new Error('영상 정보를 읽지 못했어요(시간 초과). 저전력 모드를 끄고, 영상 길이를 줄여서 다시 해 보세요.')), 25000);
+      v.addEventListener('loadedmetadata', () => { clearTimeout(to); res(); }, { once: true });
+      v.addEventListener('error', () => { clearTimeout(to); rej(new Error(mediaErrMsg(v))); }, { once: true });
+    });
+    v.src = clip.url; v.load();
+    // 일부 폰은 저전력 모드 등에서 재생을 시작해야 정보를 읽는다
+    kick = setTimeout(() => { v.play().then(() => v.pause()).catch(() => {}); }, 2500);
+    await ready;
+    clip.duration = v.duration; clip.w = v.videoWidth; clip.h = v.videoHeight;
+    if (!isFinite(clip.duration) || !clip.w || !clip.h) throw new Error('영상 화면을 읽지 못했어요(이 기기에서 지원하지 않는 코덱일 수 있어요). 아이폰은 설정 > 카메라 > 포맷에서 \"호환성 우선\"으로 찍거나, mp4(H.264)로 바꿔서 올려 주세요.');
+    try {
+      v.pause(); v.currentTime = Math.min(1, clip.duration / 3);
+      await once(v, 'seeked', 3500);
+      const c = document.createElement('canvas'); c.width = 112; c.height = Math.max(1, Math.round(112 * clip.h / clip.w));
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      clip.thumb = c.toDataURL('image/jpeg', 0.7);
+    } catch (e) { /* 썸네일은 없어도 된다 */ }
+  } finally {
+    clearTimeout(kick); v.pause(); v.removeAttribute('src'); v.load(); v.remove();
+  }
 }
 async function decodeAudio16k(file) {
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -510,25 +553,64 @@ async function decodeAudio16k(file) {
     return out;
   } finally { ac.close(); }
 }
+const MAX_DECODE_MB = 500;
+let analysisChain = Promise.resolve();
+let pendingAnalysis = 0;
+const setLoad = (msg, kind) => setStatus('loadStatus', msg, kind);
 async function addFiles(list) {
-  const files = [...list].filter(f => /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
-  if (!files.length) { toast('영상 파일만 올릴 수 있어요.'); return; }
-  for (const f of files) {
-    const clip = { id: state.uid++, file: f, name: f.name, url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', note: '소리 분석 중…', noCut: false };
+  const files = [...list].filter(f => !f.type || /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv|3gp)$/i.test(f.name));
+  if (!files.length) { setLoad('영상 파일이 아니에요. 갤러리에서 영상을 골라 주세요.', 'error'); return; }
+  const fails = []; let added = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const clip = { id: state.uid++, file: f, name: f.name || ('영상' + (i + 1)), url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', note: '소리 분석 대기 중…', mode: 'silence', draft: { text: '', dur: '3', start: '' } };
+    setLoad('영상을 불러오는 중… (' + (i + 1) + '/' + files.length + ') ' + clip.name);
     try { await readMeta(clip); }
-    catch (e) { URL.revokeObjectURL(clip.url); toast('이 영상은 브라우저에서 열 수 없어요: ' + f.name + ' (mp4/H.264로 바꿔서 올려 주세요)'); continue; }
-    state.clips.push(clip);
+    catch (e) { URL.revokeObjectURL(clip.url); fails.push(clip.name + '\n' + e.message); continue; }
+    state.clips.push(clip); added++;
     setCanvasSize(); renderClips(); refresh();
-    analyze(clip);
+    pendingAnalysis++;
+    analysisChain = analysisChain.then(() => analyze(clip)).catch(() => {}).then(() => {
+      if (--pendingAnalysis === 0 && /불러왔어요/.test($('loadStatus').textContent) && !/못했어요/.test($('loadStatus').textContent)) setLoad('소리 분석까지 끝났어요. 2단계에서 자막을 만들어 보세요.', 'ok');
+    });
   }
+  if (fails.length) setLoad((added ? added + '개는 불러왔고, ' : '') + fails.length + '개는 불러오지 못했어요.\n\n' + fails.join('\n\n'), 'error');
+  else setLoad('영상 ' + added + '개를 불러왔어요. 소리를 분석하는 동안 잠시 기다려 주세요.', 'ok');
 }
 async function analyze(clip) {
+  if (!state.clips.includes(clip)) return;
+  const mbSize = clip.file.size / 1048576;
+  if (mbSize > MAX_DECODE_MB) {
+    clip.note = '용량이 커서(' + Math.round(mbSize) + 'MB) 소리 분석을 건너뛰었어요. 짧게 나눠 올리면 자막과 자르기를 쓸 수 있어요';
+    renderClips(); refresh(); return;
+  }
+  clip.note = '소리 분석 중…'; renderClips();
   try {
     clip.audio = await decodeAudio16k(clip.file);
     clip.db = computeEnergy(clip.audio, 16000);
     clip.note = '';
-  } catch (e) { clip.note = '소리를 읽지 못했어요'; }
+  } catch (e) { clip.note = '소리를 읽지 못했어요(오디오가 없거나 형식 미지원). 이 클립은 자막과 자르기를 쓸 수 없어요'; }
   renderClips(); refresh();
+}
+function addManualCaption(clip, text, durStr, startStr) {
+  text = String(text || '').trim();
+  if (!text) return '자막 내용을 먼저 적어 주세요.';
+  const dur = parseFloat(durStr);
+  if (!(dur >= 0.5)) return '보여줄 시간을 0.5초 이상으로 적어 주세요.';
+  if (dur > clip.duration) return '이 클립은 ' + clip.duration.toFixed(1) + '초라서 ' + dur + '초는 넣을 수 없어요.';
+  let s;
+  if (String(startStr || '').trim() !== '') {
+    s = parseFloat(startStr);
+    if (!isFinite(s) || s < 0 || s + dur > clip.duration + 1e-6) return '영상 위치는 0초부터 ' + Math.max(0, clip.duration - dur).toFixed(1) + '초 사이로 적어 주세요.';
+    if (clip.subs.some(x => s < x.e - 1e-6 && s + dur > x.s + 1e-6)) return '그 위치에는 이미 다른 자막이 있어요. 다른 위치를 적거나 비워 두세요.';
+  } else {
+    const m = clip.subs.filter(x => x.manual).map(x => x.e);
+    s = findFreeStart(clip.subs, dur, clip.duration, m.length ? Math.max(...m) : 0);
+    if (s == null) return '이 클립에는 ' + dur + '초가 들어갈 빈 자리가 없어요. 시간을 줄이거나 영상 위치를 직접 적어 주세요.';
+  }
+  const sub = newSub(clip, s, s + dur, text); sub.manual = true;
+  clip.subs.push(sub); clip.subs.sort((a, b) => a.s - b.s);
+  return null;
 }
 function removeClip(id) {
   const i = state.clips.findIndex(c => c.id === id); if (i < 0) return;
@@ -555,12 +637,40 @@ function renderClips() {
       h('button', { class: 'btn small', type: 'button', 'aria-label': '앞으로', text: '↑', onclick: () => moveClip(clip.id, -1) }),
       h('button', { class: 'btn small', type: 'button', 'aria-label': '뒤로', text: '↓', onclick: () => moveClip(clip.id, 1) }),
       h('button', { class: 'btn small', type: 'button', 'aria-label': '삭제', text: '삭제', onclick: () => removeClip(clip.id) }));
-    const cb = h('input', { type: 'checkbox', 'aria-label': '이 클립은 자르지 않고 그대로 쓰기' });
-    cb.checked = !!clip.noCut; cb.disabled = !S.cut;
-    cb.addEventListener('change', () => { clip.noCut = cb.checked; refresh(); });
-    const keep = h('label', { class: 'nocut', title: S.cut ? '' : '3단계에서 자르기를 켜면 고를 수 있어요' }, cb, document.createTextNode('이 클립은 자르지 않고 그대로 쓰기'));
+    const modeSel = h('select', { 'aria-label': '편집 방식' },
+      h('option', { value: 'silence', text: '조용한 구간 자르기' }),
+      h('option', { value: 'all', text: '자르지 않고 그대로 쓰기' }),
+      h('option', { value: 'subs', text: '자막이 있는 부분만 쓰기' }));
+    modeSel.value = clip.mode;
+    modeSel.addEventListener('change', () => { clip.mode = modeSel.value; refresh(); });
+    const modeRow = h('label', { class: 'mode' }, h('span', { text: '편집 방식' }), modeSel);
     const strip = h('canvas', { class: 'strip', 'data-id': clip.id, role: 'img', 'aria-label': '소리 크기와 잘리는 구간' });
-    ul.append(h('li', { class: 'clip' }, thumb, meta, ctl, keep, strip));
+    const d = clip.draft;
+    const tIn = h('input', { type: 'text', maxlength: '80', placeholder: '소리 없는 장면에 넣을 글자 (예: 성수동 카페 도착)', 'aria-label': '직접 쓰는 자막 내용' });
+    const durIn = h('input', { type: 'number', step: '0.5', min: '0.5', inputmode: 'decimal', 'aria-label': '보여줄 시간(초)' });
+    const startIn = h('input', { type: 'number', step: '0.1', min: '0', inputmode: 'decimal', placeholder: '자동', 'aria-label': '영상에서 시작할 위치(초)' });
+    tIn.value = d.text; durIn.value = d.dur; startIn.value = d.start;
+    tIn.addEventListener('input', () => { d.text = tIn.value; });
+    durIn.addEventListener('input', () => { d.dur = durIn.value; });
+    startIn.addEventListener('input', () => { d.start = startIn.value; });
+    const addNow = () => {
+      const err = addManualCaption(clip, tIn.value, durIn.value, startIn.value);
+      if (err) { toast(err); return; }
+      d.text = ''; d.start = '';
+      renderClips(); renderSubs(); refresh();
+    };
+    tIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addNow(); } });
+    const capForm = h('div', { class: 'cap' }, tIn,
+      h('div', { class: 'cap-row' },
+        h('label', {}, h('span', { text: '보여줄 시간(초)' }), durIn),
+        h('label', {}, h('span', { text: '영상 위치(초)' }), startIn),
+        h('button', { class: 'btn small', type: 'button', text: '+ 자막 넣기', onclick: addNow })));
+    const manual = clip.subs.filter(x => x.manual);
+    const chips = manual.length ? h('div', { class: 'chips' }, ...manual.map(m => h('button', {
+      class: 'chip', type: 'button', title: '눌러서 지우기', 'aria-label': '자막 지우기: ' + m.text,
+      text: m.text + ' · ' + (m.e - m.s).toFixed(1) + '초 ✕',
+      onclick: () => { clip.subs = clip.subs.filter(x => x !== m); renderClips(); renderSubs(); refresh(); } }))) : null;
+    ul.append(h('li', { class: 'clip' }, thumb, meta, ctl, modeRow, strip, capForm, chips));
   });
   drawStrips();
 }
@@ -664,8 +774,8 @@ const loadFontsSoon = () => { clearTimeout(fontTimer); fontTimer = setTimeout(lo
 // ---------------------------------------------------------------- 재생 엔진 (영상 2개를 번갈아 써서 컷에서 끊기지 않게)
 function mkVideo() {
   const v = document.createElement('video');
-  v.playsInline = true; v.preload = 'auto';
-  v.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+  v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', '');
+  v.style.cssText = HIDE_CSS;
   document.body.append(v); return v;
 }
 const V = [mkVideo(), mkVideo()]; let act = 0;
@@ -690,8 +800,8 @@ function seekV(v, t) {
 }
 async function prepare(v, ci, t) {
   const clip = state.clips[ci]; if (!clip) return;
-  if (v.dataset.cid !== String(clip.id)) { v.dataset.cid = String(clip.id); v.src = clip.url; await once(v, 'loadedmetadata', 10000); }
-  else if (v.readyState < 1) await once(v, 'loadedmetadata', 10000);
+  if (v.dataset.cid !== String(clip.id)) { v.dataset.cid = String(clip.id); v.src = clip.url; v.load(); await once(v, 'loadedmetadata', 20000); }
+  else if (v.readyState < 1) await once(v, 'loadedmetadata', 20000);
   await seekV(v, t);
 }
 function setPlayUi(on) {
@@ -786,6 +896,7 @@ function renderSubs() {
       const row = h('li', { class: 'sub', 'data-clip': clip.id, 'data-id': sub.id },
         h('div', { class: 'times' },
           h('button', { class: 'chip', type: 'button', 'data-act': 'jump', text: fmtPrecise(sub.s) }),
+          sub.manual ? h('span', { class: 'tag', text: '직접' }) : null,
           h('input', { type: 'number', step: '0.1', min: '0', 'data-f': 's', value: sub.s.toFixed(1), 'aria-label': '시작 시간(초)' }),
           document.createTextNode('→'),
           h('input', { type: 'number', step: '0.1', min: '0', 'data-f': 'e', value: sub.e.toFixed(1), 'aria-label': '끝 시간(초)' })),
@@ -959,7 +1070,9 @@ async function makeSubtitles() {
       else { const copy = clip.audio.slice(); res = await callWorker({ type: 'transcribe', audio: copy, lang: LANG_NAME[S.lang] }, [copy.buffer]); }
       let chunks = res.chunks;
       if (!chunks.length && res.text) chunks = [{ text: res.text, s: 0, e: clip.duration }];
-      clip.subs = chunksToSubs(clip, chunks); total += clip.subs.length;
+      const manual = clip.subs.filter(x => x.manual);
+      const gen = chunksToSubs(clip, chunks).filter(g => !manual.some(m => g.s < m.e && g.e > m.s));
+      clip.subs = [...manual, ...gen].sort((a, b) => a.s - b.s); total += gen.length;
       renderSubs(); renderClips(); refresh();
     }
     setStatus('sttStatus', total ? `자막 ${total}개를 만들었어요. 4단계에서 문장을 다듬어 보세요.` : '말소리를 찾지 못했어요. 영상에 소리가 있는지, 말하는 언어가 맞는지 확인해 주세요.', total ? 'ok' : 'error');
