@@ -108,6 +108,9 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 .clip .meta b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .clip .meta span{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
 .clip .ctl{display:flex;gap:6px}
+.nocut{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer;padding-top:2px}
+.nocut input{width:18px;height:18px;accent-color:var(--accent)}
+.nocut:has(input:disabled){opacity:.5;cursor:not-allowed}
 .strip{grid-column:1/-1;width:100%;height:46px;display:block;border-radius:8px;background:var(--bg);margin-top:4px}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
 .legend i{display:inline-block;width:14px;height:8px;border-radius:2px;margin-right:6px;vertical-align:middle}
@@ -222,7 +225,7 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
           <input id="pad" type="range" min="0.05" max="0.4" step="0.01" value="0.15">
         </label>
       </div>
-      <p class="hint">자막이 있는 구간은 강도와 상관없이 항상 남아요.</p>
+      <p class="hint">자막이 있는 구간은 강도와 상관없이 항상 남아요. 자르고 싶지 않은 클립은 1단계 목록에서 클립마다 '자르지 않고 그대로 쓰기'를 켜세요.</p>
     </section>
 
     <section class="card" id="c4">
@@ -345,7 +348,7 @@ function speechRanges(db, duration, o) {
 }
 function keepRanges(clip, S) {
   const dur = clip.duration;
-  if (!S.cut || !clip.db) return [{ s: 0, e: dur }];
+  if (!S.cut || clip.noCut || !clip.db) return [{ s: 0, e: dur }];
   const r = speechRanges(clip.db, dur, S);
   for (const sub of clip.subs) r.push({ s: Math.max(0, sub.s - 0.1), e: Math.min(dur, sub.e + 0.1) });
   return mergeRanges(r);
@@ -511,7 +514,7 @@ async function addFiles(list) {
   const files = [...list].filter(f => /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
   if (!files.length) { toast('영상 파일만 올릴 수 있어요.'); return; }
   for (const f of files) {
-    const clip = { id: state.uid++, file: f, name: f.name, url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', note: '소리 분석 중…' };
+    const clip = { id: state.uid++, file: f, name: f.name, url: URL.createObjectURL(f), duration: 0, w: 0, h: 0, db: null, audio: null, subs: [], thumb: '', note: '소리 분석 중…', noCut: false };
     try { await readMeta(clip); }
     catch (e) { URL.revokeObjectURL(clip.url); toast('이 영상은 브라우저에서 열 수 없어요: ' + f.name + ' (mp4/H.264로 바꿔서 올려 주세요)'); continue; }
     state.clips.push(clip);
@@ -552,8 +555,12 @@ function renderClips() {
       h('button', { class: 'btn small', type: 'button', 'aria-label': '앞으로', text: '↑', onclick: () => moveClip(clip.id, -1) }),
       h('button', { class: 'btn small', type: 'button', 'aria-label': '뒤로', text: '↓', onclick: () => moveClip(clip.id, 1) }),
       h('button', { class: 'btn small', type: 'button', 'aria-label': '삭제', text: '삭제', onclick: () => removeClip(clip.id) }));
+    const cb = h('input', { type: 'checkbox', 'aria-label': '이 클립은 자르지 않고 그대로 쓰기' });
+    cb.checked = !!clip.noCut; cb.disabled = !S.cut;
+    cb.addEventListener('change', () => { clip.noCut = cb.checked; refresh(); });
+    const keep = h('label', { class: 'nocut', title: S.cut ? '' : '3단계에서 자르기를 켜면 고를 수 있어요' }, cb, document.createTextNode('이 클립은 자르지 않고 그대로 쓰기'));
     const strip = h('canvas', { class: 'strip', 'data-id': clip.id, role: 'img', 'aria-label': '소리 크기와 잘리는 구간' });
-    ul.append(h('li', { class: 'clip' }, thumb, meta, ctl, strip));
+    ul.append(h('li', { class: 'clip' }, thumb, meta, ctl, keep, strip));
   });
   drawStrips();
 }
@@ -1059,7 +1066,7 @@ const HINTS = {
 };
 document.querySelectorAll('input[name=model]').forEach(r => r.addEventListener('change', e => { S.model = e.target.value; $('modelHint').textContent = HINTS[S.model]; }));
 $('maxChars').addEventListener('input', e => { S.maxChars = +e.target.value; $('maxCharsV').textContent = e.target.value; });
-$('cut').addEventListener('change', e => { S.cut = e.target.checked; $('cutOpts').style.opacity = S.cut ? 1 : .5; refresh(); });
+$('cut').addEventListener('change', e => { S.cut = e.target.checked; $('cutOpts').style.opacity = S.cut ? 1 : .5; renderClips(); refresh(); });
 const bind = (id, key, fmt, redo) => $(id).addEventListener('input', e => { S[key] = +e.target.value; $(id + 'V').textContent = fmt(S[key]); redo(); });
 let rfTimer = 0; const refreshSoon = () => { clearTimeout(rfTimer); rfTimer = setTimeout(refresh, 120); };
 bind('sens', 'sens', v => String(v), refreshSoon);
