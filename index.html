@@ -458,6 +458,90 @@ function wrapLines(measure, text, maxW) {
   }
   return lines.length ? lines : [''];
 }
+
+// ---- MP4/MOV에서 소리 트랙(AAC)만 뽑아 내는 파서. 큰 영상을 통째로 메모리에 올리지 않으려고 쓴다.
+const u32 = (d, o) => ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) >>> 0;
+const u64 = (d, o) => u32(d, o) * 4294967296 + u32(d, o + 4);
+const boxType = (d, o) => String.fromCharCode(d[o], d[o + 1], d[o + 2], d[o + 3]);
+function boxList(d, s, e) {
+  const out = []; let p = s;
+  while (p + 8 <= e) {
+    let size = u32(d, p), hdr = 8; const type = boxType(d, p + 4);
+    if (size === 1) { size = u64(d, p + 8); hdr = 16; } else if (size === 0) size = e - p;
+    if (size < hdr) break;
+    out.push({ type, s: p + hdr, e: Math.min(e, p + size) });
+    p += size;
+  }
+  return out;
+}
+const subBox = (d, b, type) => (b ? boxList(d, b.s, b.e).find(x => x.type === type) || null : null);
+function descLen(d, p) { let len = 0, n = 0; while (n < 4) { const b = d[p + n]; len = (len << 7) | (b & 0x7f); n++; if (!(b & 0x80)) break; } return { len, n }; }
+// d: moov 상자 전체. 반환: { objectType, freqIdx, chan, chunks: [{ off, len, sizes }] } 또는 null(지원 안 하는 형식)
+function parseMoovAudio(d) {
+  const moov = boxList(d, 0, d.length).find(b => b.type === 'moov'); if (!moov) return null;
+  for (const trak of boxList(d, moov.s, moov.e)) {
+    if (trak.type !== 'trak') continue;
+    const mdia = subBox(d, trak, 'mdia'), hdlr = subBox(d, mdia, 'hdlr');
+    if (!hdlr || boxType(d, hdlr.s + 8) !== 'soun') continue;
+    const stbl = subBox(d, subBox(d, mdia, 'minf'), 'stbl'); if (!stbl) return null;
+    const stsd = subBox(d, stbl, 'stsd'), stsz = subBox(d, stbl, 'stsz'), stsc = subBox(d, stbl, 'stsc');
+    const stco = subBox(d, stbl, 'stco'), co64 = subBox(d, stbl, 'co64');
+    if (!stsd || !stsz || !stsc || !(stco || co64)) return null;
+    // 소리 설정(esds)
+    const es = stsd.s + 8, esEnd = Math.min(stsd.e, es + u32(d, es));
+    if (boxType(d, es + 4) !== 'mp4a') return null;
+    const ver = (d[es + 16] << 8) | d[es + 17];
+    const kids = boxList(d, es + 36 + (ver === 1 ? 16 : ver === 2 ? 36 : 0), esEnd);
+    const esds = kids.find(b => b.type === 'esds') || subBox(d, kids.find(b => b.type === 'wave'), 'esds'); if (!esds) return null;
+    let p = esds.s + 4; if (d[p] !== 3) return null;
+    let l = descLen(d, p + 1); p += 1 + l.n + 2; const fl = d[p++];
+    if (fl & 0x80) p += 2; if (fl & 0x40) p += 1 + d[p]; if (fl & 0x20) p += 2;
+    if (d[p] !== 4) return null; l = descLen(d, p + 1); p += 1 + l.n; if (d[p] !== 0x40) return null; p += 13;
+    if (d[p] !== 5) return null; l = descLen(d, p + 1); p += 1 + l.n;
+    const objectType = d[p] >> 3, freqIdx = ((d[p] & 7) << 1) | (d[p + 1] >> 7), chan = (d[p + 1] >> 3) & 15;
+    if (objectType < 1 || objectType > 4 || freqIdx > 12 || chan < 1 || chan > 7) return null;
+    // 샘플 크기
+    const fixed = u32(d, stsz.s + 4), count = u32(d, stsz.s + 8), sizes = new Uint32Array(count);
+    if (fixed) sizes.fill(fixed);
+    else { if (stsz.s + 12 + 4 * count > stsz.e) return null; for (let i = 0; i < count; i++) sizes[i] = u32(d, stsz.s + 12 + 4 * i); }
+    if (!count) return null;
+    // 묶음(chunk)마다 샘플 몇 개인지
+    const nsc = u32(d, stsc.s + 4), sc = [];
+    if (stsc.s + 8 + 12 * nsc > stsc.e || !nsc) return null;
+    for (let i = 0; i < nsc; i++) sc.push({ first: u32(d, stsc.s + 8 + 12 * i), per: u32(d, stsc.s + 12 + 12 * i) });
+    const nco = u32(d, (stco || co64).s + 4), big = !stco, base = (stco || co64).s + 8;
+    if (base + (big ? 8 : 4) * nco > (stco || co64).e) return null;
+    const chunks = []; let si = 0, ei = 0;
+    for (let ci = 0; ci < nco; ci++) {
+      while (ei + 1 < sc.length && sc[ei + 1].first <= ci + 1) ei++;
+      const per = sc[ei].per; if (si + per > count) return null;
+      const sz = sizes.subarray(si, si + per); si += per;
+      let len = 0; for (let k = 0; k < sz.length; k++) len += sz[k];
+      chunks.push({ off: big ? u64(d, base + 8 * ci) : u32(d, base + 4 * ci), len, sizes: sz });
+    }
+    return { objectType, freqIdx, chan, chunks, samples: count };
+  }
+  return null;
+}
+// info: parseMoovAudio 결과, chunkBytes[i]: i번째 묶음의 원본 바이트. AAC 샘플마다 ADTS 머리말을 붙여 이어 붙인다.
+function assembleAdts(info, chunkBytes) {
+  const total = info.chunks.reduce((a, c) => a + c.len, 0) + 7 * info.samples, out = new Uint8Array(total);
+  let o = 0;
+  info.chunks.forEach((c, i) => {
+    const src = chunkBytes[i]; let q = 0;
+    for (const size of c.sizes) {
+      const fl = size + 7;
+      out[o] = 0xFF; out[o + 1] = 0xF1;
+      out[o + 2] = ((info.objectType - 1) << 6) | (info.freqIdx << 2) | (info.chan >> 2);
+      out[o + 3] = ((info.chan & 3) << 6) | (fl >> 11);
+      out[o + 4] = (fl >> 3) & 0xFF;
+      out[o + 5] = ((fl & 7) << 5) | 0x1F;
+      out[o + 6] = 0xFC;
+      out.set(src.subarray(q, q + size), o + 7); o += 7 + size; q += size;
+    }
+  });
+  return out;
+}
 // ==CORE-END==
 
 // ---------------------------------------------------------------- 상태
@@ -508,6 +592,25 @@ function mediaErrMsg(v) {
   if (c === 3) return '영상 파일이 손상됐거나 끝까지 받아지지 않았어요. 다시 골라 주세요.';
   return '영상을 열지 못했어요(코드 ' + (c || '?') + ').';
 }
+async function makeThumb(clip) {
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+  v.style.cssText = HIDE_CSS; document.body.append(v);
+  try {
+    v.src = clip.url; v.load();
+    await once(v, 'loadeddata', 15000);
+    v.currentTime = Math.min(1, clip.duration / 3);
+    await once(v, 'seeked', 6000);
+    const c = document.createElement('canvas'); c.width = 112; c.height = Math.max(1, Math.round(112 * clip.h / clip.w));
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    clip.thumb = c.toDataURL('image/jpeg', 0.7);
+    const li = document.querySelector('.clip[data-id="' + clip.id + '"]');
+    const first = li && li.firstElementChild;
+    if (first && first.classList.contains('ph')) first.replaceWith(h('img', { src: clip.thumb, alt: '' }));
+  } catch (e) { /* 썸네일은 없어도 된다 */ }
+  finally { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); }
+}
 async function readMeta(clip) {
   const v = document.createElement('video');
   v.muted = true; v.playsInline = true; v.preload = 'metadata';
@@ -526,31 +629,94 @@ async function readMeta(clip) {
     await ready;
     clip.duration = v.duration; clip.w = v.videoWidth; clip.h = v.videoHeight;
     if (!isFinite(clip.duration) || !clip.w || !clip.h) throw new Error('영상 화면을 읽지 못했어요(이 기기에서 지원하지 않는 코덱일 수 있어요). 아이폰은 설정 > 카메라 > 포맷에서 \"호환성 우선\"으로 찍거나, mp4(H.264)로 바꿔서 올려 주세요.');
-    try {
-      v.pause(); v.currentTime = Math.min(1, clip.duration / 3);
-      await once(v, 'seeked', 3500);
-      const c = document.createElement('canvas'); c.width = 112; c.height = Math.max(1, Math.round(112 * clip.h / clip.w));
-      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-      clip.thumb = c.toDataURL('image/jpeg', 0.7);
-    } catch (e) { /* 썸네일은 없어도 된다 */ }
   } finally {
     clearTimeout(kick); v.pause(); v.removeAttribute('src'); v.load(); v.remove();
   }
 }
-async function decodeAudio16k(file) {
+const FAST_AUDIO_MIN = 32 * 1048576;   // 이 크기 이상이면 소리 트랙만 읽는 빠른 길을 먼저 시도
+async function readMoov(file) {
+  let pos = 0; const n = file.size;
+  while (pos + 8 <= n) {
+    const h = new Uint8Array(await file.slice(pos, Math.min(n, pos + 16)).arrayBuffer());
+    let size = u32(h, 0), hdr = 8; const type = boxType(h, 4);
+    if (size === 1) { if (h.length < 16) return null; size = u64(h, 8); hdr = 16; } else if (size === 0) size = n - pos;
+    if (size < hdr) return null;
+    if (type === 'moov') return size > 96 * 1048576 ? null : new Uint8Array(await file.slice(pos, pos + size).arrayBuffer());
+    pos += size;
+  }
+  return null;
+}
+// 소리 묶음이 잘게 흩어져 있으면 하나씩 읽는 것보다 파일을 8MB씩 훑는 편이 빠르다(메모리는 8MB만 쓴다)
+const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
+async function readChunksScan(file, chunks) {
+  const order = chunks.map((c, i) => i).sort((a, b) => chunks[a].off - chunks[b].off);
+  const bufs = chunks.map(c => new Uint8Array(c.len));
+  const lo = chunks[order[0]].off, hi = chunks.reduce((m, c) => Math.max(m, c.off + c.len), 0), WIN = 8 * 1048576;
+  let k0 = 0;
+  for (let ws = lo; ws < hi; ws += WIN) {
+    const we = Math.min(hi, ws + WIN);
+    const u = new Uint8Array(await file.slice(ws, we).arrayBuffer()); if (u.length !== we - ws) throw new Error('short read');
+    while (k0 < order.length && chunks[order[k0]].off + chunks[order[k0]].len <= ws) k0++;
+    for (let k = k0; k < order.length; k++) {
+      const c = chunks[order[k]]; if (c.off >= we) break;
+      const a = Math.max(c.off, ws), b = Math.min(c.off + c.len, we);
+      if (b > a) bufs[order[k]].set(u.subarray(a - ws, b - ws), a - c.off);
+    }
+  }
+  return bufs;
+}
+async function extractAdts(file, scanAbove = 600) {
+  const moov = await readMoov(file); if (!moov) return null;
+  const info = parseMoovAudio(moov); if (!info || info.chunks.length > 200000) return null;
+  const groups = [];
+  for (const c of info.chunks) {
+    const g = groups[groups.length - 1];
+    if (g && g.end === c.off) { g.end += c.len; g.items.push(c); } else groups.push({ start: c.off, end: c.off + c.len, items: [c] });
+  }
+  if (groups.some(g => g.end > file.size)) return null;
+  let list;
+  if (groups.length > scanAbove) list = await readChunksScan(file, info.chunks);
+  else {
+    const bytes = new Map();
+    for (let i = 0; i < groups.length; i += 32) {
+      const part = groups.slice(i, i + 32);
+      const bufs = await Promise.all(part.map(g => file.slice(g.start, g.end).arrayBuffer()));
+      part.forEach((g, k) => {
+        const u = new Uint8Array(bufs[k]); if (u.length !== g.end - g.start) throw new Error('short read');
+        for (const c of g.items) bytes.set(c, u.subarray(c.off - g.start, c.off - g.start + c.len));
+      });
+    }
+    list = info.chunks.map(c => bytes.get(c));
+  }
+  const out = assembleAdts(info, list);
+  out.rate = AAC_RATES[info.freqIdx];
+  return out;
+}
+async function decodeAudio16k(file, expectedDur) {
   const AC = window.AudioContext || window.webkitAudioContext;
   const ac = new AC({ sampleRate: 16000 });
+  const dec = buf => new Promise((res, rej) => { const p = ac.decodeAudioData(buf, res, rej); if (p && p.catch) p.catch(rej); });
   try {
-    const buf = await file.arrayBuffer();
-    const ab = await new Promise((res, rej) => { const p = ac.decodeAudioData(buf, res, rej); if (p && p.catch) p.catch(rej); });
+    let ab = null, skip = 0; decodeAudio16k.last = 'full';
+    if (file.size >= FAST_AUDIO_MIN && expectedDur > 0) {
+      try {
+        const adts = await extractAdts(file);
+        if (adts) {
+          const a = await dec(adts.buffer);
+          // AAC는 맨 앞에 디코더 지연(1024샘플)이 붙는다. 영상 시간과 맞추려고 그만큼 덜어 낸다
+          if (Math.abs(a.duration - expectedDur) <= Math.max(2, expectedDur * 0.05)) { ab = a; decodeAudio16k.last = 'fast'; skip = Math.round(1024 * 16000 / adts.rate); }
+        }
+      } catch (e) { ab = null; }
+    }
+    if (!ab) ab = await dec(await file.arrayBuffer());
     if (ab.sampleRate !== 16000) {
       const off = new OfflineAudioContext(1, Math.ceil(ab.duration * 16000), 16000);
       const src = off.createBufferSource(); src.buffer = ab; src.connect(off.destination); src.start();
-      return (await off.startRendering()).getChannelData(0).slice();
+      return (await off.startRendering()).getChannelData(0).slice(skip);
     }
     const ch = ab.numberOfChannels, len = ab.length, out = new Float32Array(len);
     for (let c = 0; c < ch; c++) { const d = ab.getChannelData(c); for (let i = 0; i < len; i++) out[i] += d[i] / ch; }
-    return out;
+    return skip ? out.slice(skip) : out;
   } finally { ac.close(); }
 }
 const MAX_DECODE_MB = 500;
@@ -568,15 +734,17 @@ async function addFiles(list) {
     try { await readMeta(clip); }
     catch (e) { URL.revokeObjectURL(clip.url); fails.push(clip.name + '\n' + e.message); continue; }
     state.clips.push(clip); added++;
-    setCanvasSize(); renderClips(); refresh();
+    setCanvasSize(); renderClips(); refresh(); makeThumb(clip);
     pendingAnalysis++;
     analysisChain = analysisChain.then(() => analyze(clip)).catch(() => {}).then(() => {
       if (--pendingAnalysis === 0 && /불러왔어요/.test($('loadStatus').textContent) && !/못했어요/.test($('loadStatus').textContent)) setLoad('소리 분석까지 끝났어요. 2단계에서 자막을 만들어 보세요.', 'ok');
     });
   }
   if (fails.length) setLoad((added ? added + '개는 불러왔고, ' : '') + fails.length + '개는 불러오지 못했어요.\n\n' + fails.join('\n\n'), 'error');
-  else setLoad('영상 ' + added + '개를 불러왔어요. 소리를 분석하는 동안 잠시 기다려 주세요.', 'ok');
+  else setLoad('영상 ' + added + '개를 불러왔어요. 소리 분석은 뒤에서 진행돼요. 그동안 아래 자막칸은 미리 쓸 수 있어요.', 'ok');
 }
+const metaText = clip => fmtClock(clip.duration) + ' · ' + clip.w + '×' + clip.h + (clip.note ? ' · ' + clip.note : '');
+function paintMeta(clip) { const el = document.querySelector('.clip[data-id="' + clip.id + '"] .meta span'); if (el) el.textContent = metaText(clip); }
 async function analyze(clip) {
   if (!state.clips.includes(clip)) return;
   const mbSize = clip.file.size / 1048576;
@@ -584,12 +752,15 @@ async function analyze(clip) {
     clip.note = '용량이 커서(' + Math.round(mbSize) + 'MB) 소리 분석을 건너뛰었어요. 짧게 나눠 올리면 자막과 자르기를 쓸 수 있어요';
     renderClips(); refresh(); return;
   }
+  const t0 = Date.now();
+  const tick = setInterval(() => { clip.note = '소리 분석 중… ' + Math.round((Date.now() - t0) / 1000) + '초'; paintMeta(clip); }, 1000);
   clip.note = '소리 분석 중…'; renderClips();
   try {
-    clip.audio = await decodeAudio16k(clip.file);
+    clip.audio = await decodeAudio16k(clip.file, clip.duration); clip.audioPath = decodeAudio16k.last;
     clip.db = computeEnergy(clip.audio, 16000);
     clip.note = '';
   } catch (e) { clip.note = '소리를 읽지 못했어요(오디오가 없거나 형식 미지원). 이 클립은 자막과 자르기를 쓸 수 없어요'; }
+  finally { clearInterval(tick); }
   renderClips(); refresh();
 }
 function addManualCaption(clip, text, durStr, startStr) {
@@ -632,7 +803,7 @@ function renderClips() {
     const thumb = clip.thumb ? h('img', { src: clip.thumb, alt: '' }) : h('div', { class: 'ph' });
     const meta = h('div', { class: 'meta' },
       h('b', { text: (i + 1) + '. ' + clip.name }),
-      h('span', { text: fmtClock(clip.duration) + ' · ' + clip.w + '×' + clip.h + (clip.note ? ' · ' + clip.note : '') }));
+      h('span', { text: metaText(clip) }));
     const ctl = h('div', { class: 'ctl' },
       h('button', { class: 'btn small', type: 'button', 'aria-label': '앞으로', text: '↑', onclick: () => moveClip(clip.id, -1) }),
       h('button', { class: 'btn small', type: 'button', 'aria-label': '뒤로', text: '↓', onclick: () => moveClip(clip.id, 1) }),
@@ -670,7 +841,7 @@ function renderClips() {
       class: 'chip', type: 'button', title: '눌러서 지우기', 'aria-label': '자막 지우기: ' + m.text,
       text: m.text + ' · ' + (m.e - m.s).toFixed(1) + '초 ✕',
       onclick: () => { clip.subs = clip.subs.filter(x => x !== m); renderClips(); renderSubs(); refresh(); } }))) : null;
-    ul.append(h('li', { class: 'clip' }, thumb, meta, ctl, modeRow, strip, capForm, chips));
+    ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl, modeRow, strip, capForm, chips));
   });
   drawStrips();
 }
@@ -1198,7 +1369,7 @@ $('modelHint').textContent = HINTS.small;
 $('fileWarn').hidden = location.protocol !== 'file:';
 $('cutOpts').style.opacity = 1;
 renderStyles(); renderSubs(); setCanvasSize(); renderFrame(0); loadFonts(); updateSummary();
-window.__vlog = { S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
+window.__vlog = { extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
 </script>
 </body>
 </html>
