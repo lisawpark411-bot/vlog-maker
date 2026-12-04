@@ -141,6 +141,16 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 .cap-row label{display:grid;gap:2px;font-size:12px;color:var(--muted)}
 .cap-row input{width:96px;min-height:38px;padding:4px 8px}
 .chips{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap}
+.chips .lbl{flex-basis:100%;font-size:12.5px;color:var(--muted)}
+.chip.sel{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:700}
+.chip.off{opacity:.55;text-decoration:line-through}
+.auto{display:grid;gap:10px;border:2px solid var(--accent);border-radius:12px;padding:12px;background:var(--bg)}
+.auto-h{display:grid;gap:2px}
+.auto-h b{font-size:16px}
+.auto-h span{color:var(--muted);font-size:13px}
+.auto-row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+.auto-row .field{min-width:96px}
+.auto-row .btn.primary{flex:1;min-width:190px}
 .tag{font-size:12px;color:var(--blue);font-weight:700}
 .strip{grid-column:1/-1;width:100%;height:46px;display:block;border-radius:8px;background:var(--bg);margin-top:4px}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
@@ -174,7 +184,7 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
 <body>
 <header class="top">
   <h1><i></i>브이컷</h1>
-  <p>영상을 올리면 말한 문장이 자막이 되고, 조용한 구간은 잘려요.</p>
+  <p>영상을 올리면 좋은 장면만 골라 잇고, 말한 문장은 자막이 돼요.</p>
   <div class="savebar"><span id="saveState" role="status" aria-live="polite">자동 저장 켜짐</span><button class="btn small" id="saveNow" type="button">지금 저장</button></div>
 </header>
 <div class="wrap">
@@ -215,6 +225,25 @@ progress{width:100%;height:8px;accent-color:var(--accent)}
         <span>여러 개를 고르면 올린 순서대로 이어 붙여요 · 컴퓨터에서는 끌어다 놓아도 돼요</span>
       </label>
       <p class="status" id="loadStatus" role="status" aria-live="polite"></p>
+      <div class="auto" id="auto" hidden>
+        <div class="auto-h"><b>✨ 하이라이트 자동 만들기</b><span>소리·말·움직임·선명도를 보고 좋은 장면만 골라 이어 붙여요. 아래에서 영상마다 빼거나 넣을 수 있어요.</span></div>
+        <div class="auto-row">
+          <label class="field">길이
+            <select id="hlLen">
+              <option value="auto" selected>알아서</option>
+              <option value="15">15초</option>
+              <option value="30">30초</option>
+              <option value="60">1분</option>
+              <option value="120">2분</option>
+              <option value="180">3분</option>
+            </select>
+          </label>
+          <button class="btn primary" id="hlGo" type="button">하이라이트 자동 만들기</button>
+          <button class="btn" id="hlStop" type="button" hidden>멈추기</button>
+        </div>
+        <progress id="hlBar" max="100" value="0" hidden></progress>
+        <p class="status" id="hlStatus" role="status" aria-live="polite"></p>
+      </div>
       <ul class="clips" id="clips"></ul>
       <div class="legend" id="legend" hidden>
         <span><i style="background:var(--ink)"></i>남는 소리</span>
@@ -392,11 +421,16 @@ function speechRanges(db, duration, o) {
   if (!keep.length) return [{ s: 0, e: duration }];
   return mergeRanges(keep.map(x => ({ s: Math.max(0, x.s - o.pad), e: Math.min(duration, x.e + o.pad) })));
 }
-// 클립 한 개에서 쓸 구간. mode: 'silence' 조용한 구간 자르기 / 'all' 그대로 / 'subs' 자막이 있는 부분만
+// 클립 한 개에서 쓸 구간. mode: 'silence' 조용한 구간 자르기 / 'all' 그대로 / 'subs' 자막이 있는 부분만 / 'hl' 자동으로 고른 하이라이트 장면(+직접 쓴 자막 구간)
 function keepRanges(clip, S) {
   const dur = clip.duration, mode = clip.mode || 'silence', whole = [{ s: 0, e: dur }];
   if (!(dur > 0)) return [];
   if (mode === 'all') return whole;
+  if (mode === 'hl') {
+    if (!clip.hl) return whole;
+    const man = clip.subs.filter(x => x.manual && x.text && x.text.trim()).map(x => ({ s: Math.max(0, x.s), e: Math.min(dur, x.e) }));
+    return mergeRanges(clip.hl.filter(x => x.on !== false).map(x => ({ s: Math.max(0, x.s), e: Math.min(dur, x.e) })).concat(man));
+  }
   if (mode === 'subs') {
     const r = clip.subs.filter(x => x.text && x.text.trim()).map(x => { const p = x.manual ? 0 : S.pad; return { s: Math.max(0, x.s - p), e: Math.min(dur, x.e + p) }; });
     return r.length ? mergeRanges(r) : whole;
@@ -580,11 +614,152 @@ function assembleAdts(info, chunkBytes) {
   });
   return out;
 }
+// ---------------------------------------------------------------- 하이라이트 자동 고르기 (순수 계산)
+// 영상을 dt초 간격으로 나눠 구간마다 점수를 매기고, 점수가 높은 곳부터 목표 길이만큼 고른다.
+const sampleDt = dur => clamp(dur / 60, 1.5, 5);
+// 값이 같은 것끼리는 평균 순위를 주는 0~1 순위. 전부 같으면 0.5.
+function rankNorm(vals) {
+  const n = vals.length; if (!n) return [];
+  const idx = vals.map((v, i) => i).sort((a, b) => vals[a] - vals[b]), out = new Array(n);
+  let i = 0;
+  while (i < n) {
+    let j = i; while (j + 1 < n && vals[idx[j + 1]] === vals[idx[i]]) j++;
+    const r = n > 1 ? ((i + j) / 2) / (n - 1) : 0.5;
+    for (let k = i; k <= j; k++) out[idx[k]] = r;
+    i = j + 1;
+  }
+  return out;
+}
+function overlapFrac(ranges, a, b) {
+  if (!(b > a)) return 0;
+  let s = 0; for (const r of ranges) { const o = Math.min(b, r.e) - Math.max(a, r.s); if (o > 0) s += o; }
+  return Math.min(1, s / (b - a));
+}
+// 소리 크기(db)에서 구간별 '목소리·소리의 세기'와 '소리가 나는 비율', 그리고 말이 시작/끝나는 지점을 뽑는다.
+function audioFeatures(db, dur, dt) {
+  if (!db || !db.length || !(dur > 0)) return null;
+  const n = Math.ceil(dur / dt), floor = percentile(db, 0.15), ranges = speechRanges(db, dur, { sens: 10, minSil: 0.5, pad: 0 });
+  const loud = [], speech = [];
+  for (let i = 0; i < n; i++) {
+    const a = i * dt, b = Math.min(dur, a + dt);
+    const f0 = Math.floor(a / HOP), f1 = Math.min(db.length, Math.max(f0 + 1, Math.ceil(b / HOP)));
+    const w = []; for (let f = f0; f < f1; f++) w.push(db[f]);
+    loud.push(w.length ? Math.max(0, percentile(w, 0.9) - floor) : 0);
+    speech.push(overlapFrac(ranges, a, b));
+  }
+  return { n, loud, speech, starts: ranges.map(r => r.s), ends: ranges.map(r => r.e) };
+}
+// 화면 한 장(회색, 0~255)의 밝기와 선명도(라플라시안 분산), 두 장의 평균 차이(움직임)
+function grayStats(g, w, h) {
+  let sum = 0; for (let i = 0; i < g.length; i++) sum += g[i];
+  let s1 = 0, s2 = 0, c = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const p = y * w + x, l = 4 * g[p] - g[p - 1] - g[p + 1] - g[p - w] - g[p + w];
+    s1 += l; s2 += l * l; c++;
+  }
+  const m = c ? s1 / c : 0;
+  return { luma: sum / Math.max(1, g.length), sharp: c ? s2 / c - m * m : 0 };
+}
+function grayDiff(a, b) { const n = Math.min(a.length, b.length); let s = 0; for (let i = 0; i < n; i++) s += Math.abs(a[i] - b[i]); return n ? s / n : 0; }
+// 화면이 실제로 읽혔는지(검은 화면만 나오면 쓰지 않는다)
+function visUsable(vis) {
+  if (!vis || !vis.luma || !vis.luma.length) return false;
+  return vis.luma.filter(x => x != null && x > 6).length >= Math.max(1, vis.luma.length * 0.3);
+}
+const HL_W = { loud: 0.22, speech: 0.30, motion: 0.28, sharp: 0.20 };
+// feats: 클립마다 { n, loud?, speech?, motion?, sharp?, luma? } (길이 n 배열, 없는 건 생략). 모든 클립을 한데 놓고 순위를 매겨 서로 비교할 수 있게 한다.
+function scoreClips(feats) {
+  const names = ['loud', 'speech', 'motion', 'sharp'], ranked = feats.map(() => ({}));
+  for (const k of names) {
+    const val = [], where = [];
+    feats.forEach((f, ci) => { if (f[k]) for (let i = 0; i < f.n; i++) { val.push(f[k][i] == null ? NaN : f[k][i]); where.push([ci, i]); } });
+    const fin = [], pos = [];
+    val.forEach((v, j) => { if (isFinite(v)) { fin.push(v); pos.push(j); } });
+    const r = rankNorm(fin), full = new Array(val.length).fill(0.5);
+    pos.forEach((j, q) => { full[j] = r[q]; });
+    where.forEach(([ci, i], j) => { (ranked[ci][k] || (ranked[ci][k] = new Array(feats[ci].n).fill(0.5)))[i] = full[j]; });
+  }
+  return feats.map((f, ci) => {
+    const rk = ranked[ci], ks = names.filter(k => rk[k]), raw = [];
+    for (let i = 0; i < f.n; i++) {
+      let s = 0, ws = 0; for (const k of ks) { s += HL_W[k] * rk[k][i]; ws += HL_W[k]; }
+      let v = ws ? s / ws : 0.5;
+      const l = f.luma ? f.luma[i] : null;
+      if (l != null && isFinite(l)) v *= l < 25 ? 0.15 : l < 45 ? 0.6 : 1;   // 너무 어두운 장면은 뺀다
+      raw.push(v);
+    }
+    return raw.map((v, i) => 0.25 * (i > 0 ? raw[i - 1] : v) + 0.5 * v + 0.25 * (i < raw.length - 1 ? raw[i + 1] : v));
+  });
+}
+// clips: [{ dur, dt, score[], starts[], ends[], spans[{s,e}] }]  →  클립마다 [{ s, e, score }] (시간 순, 서로 겹치지 않음)
+// 1) 클립마다 가장 좋은 장면을 하나씩 먼저 넣고 2) 남은 길이는 전체에서 점수가 높은 순으로 채운다.
+function pickHighlights(clips, target, opt) {
+  const o = { minLen: 2, maxLen: 7, floor: 0.3, cover: 0.4, grow: 0.65, snapTol: 0.8, spanCap: 3, ...opt };
+  const st = clips.map(c => ({ c, rem: c.score.slice(), picks: [] }));
+  let total = 0;
+  const cov = picks => mergeRanges(picks).reduce((a, r) => a + r.e - r.s, 0);
+  const near = (list, t) => { let b = null, bd = o.snapTol; for (const x of list || []) { const d = Math.abs(x - t); if (d <= bd) { bd = d; b = x; } } return b; };
+  function place(k, i) {
+    const { c, rem, picks } = st[k], n = rem.length, peak = rem[i], thr = Math.max(0.3, o.grow * peak);
+    const peakT = Math.min(c.dur, (i + 0.5) * c.dt);
+    let l = i, r = i;
+    const len = () => Math.min(c.dur, (r + 1) * c.dt) - l * c.dt;
+    const side = () => [l > 0 ? rem[l - 1] : -1, r < n - 1 ? rem[r + 1] : -1];
+    while (len() < o.maxLen) { const [L, R] = side(); if (Math.max(L, R) < thr) break; if (R >= L) r++; else l--; }
+    while (len() < o.minLen && (l > 0 || r < n - 1)) { const [L, R] = side(); if (R >= L) r++; else l--; }
+    let s = l * c.dt, e = Math.min(c.dur, (r + 1) * c.dt);
+    const s2 = near(c.starts, s), e2 = near(c.ends, e);
+    if (s2 != null && e - s2 >= o.minLen * 0.75) s = s2;
+    if (e2 != null && e2 - s >= o.minLen * 0.75) e = e2;
+    const spans = (c.spans || []).slice().sort((a, b) => a.s - b.s), lo = s - o.spanCap, hi = e + o.spanCap;
+    for (let pass = 0; pass < 2; pass++) for (const sp of spans) {
+      if (sp.e <= s || sp.s >= e) continue;
+      if (sp.s < s) s = Math.max(sp.s, lo);
+      if (sp.e > e) e = Math.min(sp.e, hi);
+    }
+    s = Math.max(0, s); e = Math.min(c.dur, e);
+    // 목표 길이를 넘으면 가장 점수 높은 곳 둘레로 줄인다
+    const before = cov(picks), gain = cov(picks.concat([{ s, e }])) - before;
+    let accepted = true;
+    if (total + gain > target + 0.25) {
+      const allowed = target - total;
+      if (allowed < o.minLen * 0.6) accepted = false;
+      else {
+        const L2 = Math.max(o.minLen * 0.6, (e - s) - (gain - allowed));
+        if (L2 < e - s) { s = clamp(peakT - L2 / 2, s, e - L2); e = s + L2; }
+      }
+    }
+    rem[i] = 0;
+    for (let j = Math.max(0, Math.floor(s / c.dt) - 1); j <= Math.min(n - 1, Math.ceil(e / c.dt)); j++) rem[j] = 0;
+    if (!accepted) return false;
+    picks.push({ s, e, score: peak });
+    total += cov(picks) - before;
+    return true;
+  }
+  const argmax = a => { let b = 0; for (let i = 1; i < a.length; i++) if (a[i] > a[b]) b = i; return b; };
+  const order = st.map((x, k) => ({ k, m: x.rem.length ? Math.max(...x.rem) : 0 })).filter(x => x.m >= o.cover).sort((a, b) => b.m - a.m);
+  for (const { k } of order) { if (total >= target - 0.5) break; if (!place(k, argmax(st[k].rem))) break; }
+  while (total < target - 0.5) {
+    let bk = -1, bi = -1, bv = o.floor;
+    st.forEach((x, k) => x.rem.forEach((v, i) => { if (v > bv) { bv = v; bk = k; bi = i; } }));
+    if (bk < 0 || !place(bk, bi)) break;
+  }
+  // 겹치거나 0.3초 안으로 붙은 장면은 하나로 합친다
+  return st.map(x => {
+    const out = [];
+    for (const p of x.picks.slice().sort((a, b) => a.s - b.s)) {
+      const last = out[out.length - 1];
+      if (last && p.s <= last.e + 0.3) { last.e = Math.max(last.e, p.e); last.score = Math.max(last.score, p.score); }
+      else out.push({ s: p.s, e: p.e, score: p.score });
+    }
+    return out;
+  });
+}
 // ==CORE-END==
 
 // ---------------------------------------------------------------- 상태
 const $ = id => document.getElementById(id);
-const S = { cut: true, sens: 10, minSil: 0.7, pad: 0.15, styleId: 'clean', size: 1, posY: 0.8, maxChars: 18, res: 720, burn: true, lang: 'ko', model: 'small' };
+const S = { cut: true, sens: 10, minSil: 0.7, pad: 0.15, styleId: 'clean', size: 1, posY: 0.8, maxChars: 18, res: 720, burn: true, lang: 'ko', model: 'small', hl: 'auto' };
 const state = { clips: [], tl: { segs: [], subs: [], keeps: [], total: 0 }, t: 0, uid: 1 };
 const PS = { db: null, timer: 0, running: false, again: false, relink: [], failed: 0, ready: false };
 const MOCK = /[#&?]mock/.test(location.href);
@@ -859,7 +1034,7 @@ function moveClip(id, d) {
 
 function renderClips() {
   const ul = $('clips'); ul.textContent = '';
-  $('legend').hidden = !state.clips.length;
+  $('legend').hidden = !state.clips.length; $('auto').hidden = !state.clips.length;
   state.clips.forEach((clip, i) => {
     const thumb = clip.thumb ? h('img', { src: clip.thumb, alt: '' }) : h('div', { class: 'ph' });
     const meta = h('div', { class: 'meta' },
@@ -872,11 +1047,22 @@ function renderClips() {
     const modeSel = h('select', { 'aria-label': '편집 방식' },
       h('option', { value: 'silence', text: '조용한 구간 자르기' }),
       h('option', { value: 'all', text: '자르지 않고 그대로 쓰기' }),
-      h('option', { value: 'subs', text: '자막이 있는 부분만 쓰기' }));
+      h('option', { value: 'subs', text: '자막이 있는 부분만 쓰기' }),
+      h('option', { value: 'hl', text: '하이라이트 장면만 쓰기' }));
     modeSel.value = clip.mode;
-    modeSel.addEventListener('change', () => { clip.mode = modeSel.value; refresh(); });
+    modeSel.addEventListener('change', () => {
+      clip.mode = modeSel.value;
+      if (clip.mode === 'hl' && !clip.hl) toast('위의 "하이라이트 자동 만들기"를 먼저 눌러 주세요.');
+      renderClips(); refresh();
+    });
     const modeRow = h('label', { class: 'mode' }, h('span', { text: '편집 방식' }), modeSel);
     const strip = h('canvas', { class: 'strip', 'data-id': clip.id, role: 'img', 'aria-label': '소리 크기와 잘리는 구간' });
+    const hlRow = clip.mode === 'hl' && clip.hl ? h('div', { class: 'chips hlrow' },
+      h('span', { class: 'lbl', text: clip.hl.length ? '고른 장면 · 눌러서 빼거나 다시 넣기' : '이 영상에서는 고른 장면이 없어요' }),
+      ...clip.hl.map(x => h('button', {
+        class: 'chip ' + (x.on !== false ? 'sel' : 'off'), type: 'button', 'aria-pressed': String(x.on !== false),
+        text: fmtClock(x.s) + '~' + fmtClock(x.e),
+        onclick: () => { x.on = x.on === false; renderClips(); refresh(); } }))) : null;
     const d = clip.draft;
     const tIn = h('input', { type: 'text', maxlength: '80', placeholder: '소리 없는 장면에 넣을 글자 (예: 성수동 카페 도착)', 'aria-label': '직접 쓰는 자막 내용' });
     const durIn = h('input', { type: 'number', step: '0.5', min: '0.5', inputmode: 'decimal', 'aria-label': '보여줄 시간(초)' });
@@ -903,7 +1089,7 @@ function renderClips() {
       text: m.text + ' · ' + (m.e - m.s).toFixed(1) + '초 ✕',
       onclick: () => { clip.subs = clip.subs.filter(x => x !== m); renderClips(); renderSubs(); refresh(); } }))) : null;
     if (clip.loading) { ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl)); return; }
-    ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl, modeRow, strip, capForm, chips));
+    ul.append(h('li', { class: 'clip', 'data-id': clip.id }, thumb, meta, ctl, modeRow, strip, hlRow, capForm, chips));
   });
   drawStrips();
 }
@@ -1370,6 +1556,112 @@ async function makeSubtitles() {
   } finally { sttRunning = false; lock(null); $('stt').disabled = false; }
 }
 
+// ---------------------------------------------------------------- 하이라이트 자동 만들기
+const HL = { running: false, cancel: false };
+const GW = 96;                                   // 화면을 읽을 때 쓰는 작은 그림의 가로 픽셀
+const hlSay = (m, k) => setStatus('hlStatus', m, k);
+function hlBusy(on) {
+  lock(on ? 'c1' : null);
+  $('drop').inert = on; $('clips').inert = on;
+  $('hlGo').hidden = on; $('hlStop').hidden = !on; $('hlLen').disabled = on;
+  $('hlBar').hidden = !on;
+}
+// 영상을 dt초마다 넘겨 보며 밝기·선명도·앞 장면과 달라진 정도(움직임)를 잰다 (작은 그림으로만 읽어서 가볍다)
+async function sampleVisual(clip, onTick) {
+  const dur = clip.duration, dt = sampleDt(dur), n = Math.ceil(dur / dt);
+  const gh = Math.max(8, Math.round(GW * (clip.h || 16) / (clip.w || 9)));
+  const cv = document.createElement('canvas'); cv.width = GW; cv.height = gh;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+  v.style.cssText = HIDE_CSS; document.body.append(v);
+  const grab = async t => {
+    if (Math.abs(v.currentTime - t) > 0.005) {
+      v.currentTime = t;
+      try { await once(v, 'seeked', 5000); } catch (e) { return null; }
+    }
+    if (v.readyState < 2) { try { await once(v, 'loadeddata', 2000); } catch (e) { return null; } }
+    if (!v.videoWidth) return null;
+    cx.drawImage(v, 0, 0, GW, gh);
+    const d = cx.getImageData(0, 0, GW, gh).data, g = new Uint8Array(GW * gh);
+    for (let p = 0, q = 0; p < d.length; p += 4, q++) g[q] = (77 * d[p] + 150 * d[p + 1] + 29 * d[p + 2]) >> 8;
+    return g;
+  };
+  const luma = [], sharp = [], motion = []; let prev = null;
+  try {
+    v.src = clip.url; v.load();
+    await once(v, 'loadeddata', 15000);
+    for (let i = 0; i < n; i++) {
+      if (HL.cancel || !state.clips.includes(clip)) throw new Error('cancel');
+      const a = await grab(Math.min(Math.max(0, dur - 0.3), i * dt + dt / 2));   // 한 번 옮길 때마다 시간이 드니 구간당 한 장만 본다
+      if (a) { const st = grayStats(a, GW, gh); luma.push(+st.luma.toFixed(1)); sharp.push(+st.sharp.toFixed(1)); motion.push(prev ? +grayDiff(a, prev).toFixed(2) : null); }
+      else { luma.push(null); sharp.push(null); motion.push(null); }
+      prev = a;
+      onTick();
+      if (i % 3 === 2) await sleep(0);
+    }
+    return { dt, dur, luma, sharp, motion };
+  } finally { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); }
+}
+async function runHighlight() {
+  if (HL.running) return;
+  if (sttRunning || E.active) { toast('자막 만들기나 저장이 끝난 뒤에 눌러 주세요.'); return; }
+  if (!state.clips.length) { toast('먼저 영상을 올려 주세요.'); return; }
+  HL.running = true; HL.cancel = false; stopPlayback(); hlBusy(true);
+  const bar = $('hlBar'); bar.value = 0;
+  try {
+    hlSay('영상 정보를 읽는 중…'); await metaChain;
+    if (pendingAnalysis > 0) {
+      const t0 = Date.now(), tick = setInterval(() => hlSay('소리 분석을 마치는 중… ' + Math.round((Date.now() - t0) / 1000) + '초'), 1000);
+      hlSay('소리 분석을 마치는 중…');
+      try { await analysisChain; } finally { clearInterval(tick); }
+    }
+    const clips = state.clips.filter(c => !c.loading && c.duration > 0);
+    if (!clips.length) throw new Error('쓸 수 있는 영상이 없어요.');
+    if (HL.cancel) throw new Error('cancel');
+    // 1) 화면 살펴보기 (한 번 본 영상은 다시 보지 않는다)
+    const fresh = c => c.vis && c.vis.dur === c.duration && c.vis.dt === sampleDt(c.duration);
+    const need = clips.filter(c => !fresh(c)), totalN = need.reduce((a, c) => a + Math.ceil(c.duration / sampleDt(c.duration)), 0);
+    let done = 0, blind = 0;
+    for (let i = 0; i < need.length; i++) {
+      const c = need[i];
+      hlSay('화면을 살펴보는 중… ' + (i + 1) + '/' + need.length + '번째 영상');
+      try { c.vis = await sampleVisual(c, () => { bar.value = Math.round(++done / totalN * 100); }); }
+      catch (e) { if (HL.cancel || !state.clips.includes(c)) throw new Error('cancel'); c.vis = null; done += Math.ceil(c.duration / sampleDt(c.duration)); }
+    }
+    // 2) 점수 매기기 → 고르기
+    hlSay('좋은 장면을 고르는 중…'); bar.value = 100; await sleep(30);
+    const live = clips.filter(c => state.clips.includes(c));
+    const total = live.reduce((a, c) => a + c.duration, 0);
+    const want = S.hl === 'auto' ? clamp(total * 0.3, 8, 60) : +S.hl, target = Math.min(want, total);
+    const parts = live.map(c => {
+      const dt = sampleDt(c.duration), n = Math.ceil(c.duration / dt), af = audioFeatures(c.db, c.duration, dt), vu = visUsable(c.vis) ? c.vis : null;
+      const fit = a => Array.from({ length: n }, (_, i) => a[i] == null ? null : a[i]), f = { n };
+      if (af) { f.loud = af.loud; f.speech = af.speech; }
+      if (vu) { f.motion = fit(vu.motion); f.sharp = fit(vu.sharp); f.luma = fit(vu.luma); }
+      if (!af && !vu) { blind++; f.motion = Array.from({ length: n }, (_, i) => 1 - Math.abs(2 * i / Math.max(1, n - 1) - 1)); }   // 분석할 게 없으면 가운데 부분을 고른다
+      return { c, dt, af, f };
+    });
+    const scores = scoreClips(parts.map(p => p.f));
+    const picks = pickHighlights(parts.map((p, k) => ({
+      dur: p.c.duration, dt: p.dt, score: scores[k], starts: p.af ? p.af.starts : [], ends: p.af ? p.af.ends : [],
+      spans: p.c.subs.filter(x => !x.manual && x.text && x.text.trim()).map(x => ({ s: x.s, e: x.e })) })), target);
+    const count = picks.reduce((a, r) => a + r.length, 0), secs = picks.reduce((a, r) => a + r.reduce((b, x) => b + x.e - x.s, 0), 0);
+    if (!count) { hlSay('하이라이트로 고를 만한 장면을 찾지 못했어요. 너무 어둡거나 소리·움직임이 거의 없는 영상일 수 있어요.', 'error'); return; }
+    parts.forEach((p, k) => { p.c.hl = picks[k].map(x => ({ s: +x.s.toFixed(2), e: +x.e.toFixed(2), score: +x.score.toFixed(3), on: true })); p.c.mode = 'hl'; });
+    renderClips(); refresh();
+    hlSay('장면 ' + count + '개, 모두 ' + Math.round(secs) + '초를 골랐어요 (원본 ' + fmtClock(total) + ').\n위 미리보기에서 재생해 보세요. 영상마다 아래 장면 버튼을 눌러 빼거나 넣을 수 있고, 길이를 바꿔 다시 눌러도 돼요.' + (blind ? '\n분석하지 못한 영상 ' + blind + '개는 가운데 부분을 썼어요.' : ''), 'ok');
+    const st = document.querySelector('.stage'); if (st) st.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth' });
+  } catch (e) {
+    if (HL.cancel || (e && e.message === 'cancel')) hlSay('멈췄어요. 이미 살펴본 영상은 기억해 두니 다시 누르면 이어서 해요.');
+    else hlSay('하이라이트를 만들지 못했어요: ' + (e && e.message ? e.message : e), 'error');
+  } finally { HL.running = false; hlBusy(false); }
+}
+$('hlGo').addEventListener('click', runHighlight);
+$('hlStop').addEventListener('click', () => { HL.cancel = true; hlSay('멈추는 중…'); });
+$('hlLen').addEventListener('change', e => { S.hl = e.target.value; scheduleSave(); });
+
 // ---------------------------------------------------------------- 저장
 function pickMime() {
   // mp4는 H.264(avc1)로 녹화될 때만 고른다. 지원하지 않는 브라우저는 webm으로 저장한다.
@@ -1562,7 +1854,7 @@ function syncControls() {
   const F = { sens: v => String(v), minSil: v => v.toFixed(1) + '초', pad: v => v.toFixed(2) + '초', size: v => Math.round(v * 100) + '%', posY: v => Math.round(v * 100) + '%' };
   for (const id of Object.keys(F)) { $(id).value = S[id]; $(id + 'V').textContent = F[id](S[id]); }
   $('maxChars').value = S.maxChars; $('maxCharsV').textContent = String(S.maxChars);
-  $('res').value = String(S.res); $('burn').checked = !!S.burn; $('lang').value = S.lang;
+  $('res').value = String(S.res); $('burn').checked = !!S.burn; $('lang').value = S.lang; $('hlLen').value = String(S.hl || 'auto');
   document.querySelectorAll('input[name=model]').forEach(r => { r.checked = r.value === S.model; });
   $('modelHint').textContent = HINTS[S.model] || '';
   renderStyles();
@@ -1626,7 +1918,7 @@ $('fileWarn').hidden = location.protocol !== 'file:';
 $('cutOpts').style.opacity = 1;
 renderStyles(); renderSubs(); setCanvasSize(); renderFrame(0); loadFonts(); updateSummary();
 checkSaved();
-window.__vlog = { PS, idbGet, idbKeys, saveProject, restoreProject, V, extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
+window.__vlog = { HL, runHighlight, sampleVisual, PS, idbGet, idbKeys, saveProject, restoreProject, V, extractAdts, decodeAudio16k, computeEnergy, S, state, refresh, renderSubs, addFiles, makeSubtitles, exportVideo, saveSrt, E, P, buildTimeline, speechRanges };
 </script>
 </body>
 </html>
